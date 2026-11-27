@@ -78,7 +78,13 @@ CREATE TABLE accounts (
 1. 비동기 TCP 서버 뼈대 + 다중 접속 (에코 서버) - 완료
 2. 패킷 프레이밍, 송신 큐, 로직 스레드, 네트워크/로직 분리 - 완료
 3. 로그인: SessionManager, 로그인 전 차단/타임아웃, MySQL 계정 DB, DB 스레드, 회원가입/로그인
-   - 3-C (2026-11-26 추가) 월드(서버) 선택: 로스트아크의 서버 목록처럼 여러 월드를 둘 수 있는 구조로 만들고, 지금은 월드 1개("실리안")만 연다
+   - 3-C (2026-11-27 추가, M1 완료 기준 "가입 → 로그인 → 캐릭터 목록") 캐릭터 4개 자동 생성 + 캐릭터 목록
+     - 가입하면 서버가 클래스 4종 캐릭터를 하나씩 만들고 이름은 랜덤으로 짓는다. 캐릭터 생성 화면은 없다
+     - `characters(character_id, account_id FK, slot 0~3, class_id, name UNIQUE, level, created_at)`, `UNIQUE(account_id, slot)`
+     - 계정 INSERT와 캐릭터 4개 INSERT는 한 트랜잭션 (캐릭터 없는 계정이 생기지 않게). 이름이 겹치면(1062) 새 이름으로 재시도
+     - 로그인 후 `C2S_CharacterList` / `S2C_CharacterList`. class_id 숫자와 클래스 이름 매핑은 팀과 맞춘다 (서버는 숫자만 저장)
+     - 계정 닉네임(`accounts.nickname`)은 일단 유지 (원정대 이름처럼 사용)
+   - 3-D (2026-11-26 추가, 캐릭터 다음으로 순서 변경) 월드(서버) 선택: 로스트아크의 서버 목록처럼 여러 월드를 둘 수 있는 구조로 만들고, 지금은 월드 1개("실리안")만 연다
      - 프로세스는 하나. 세션·방이 `worldId`를 들고 같은 월드끼리만 보인다 (나중에 월드별 프로세스로 떼기 쉽게)
      - 로그인 성공 → `C2S_WorldList` / `S2C_WorldList` → `C2S_SelectWorld` / `S2C_SelectWorldResult` → 상태 `LoggedIn` → `InWorld`. 방 패킷은 `InWorld`에서만 받는다
      - 월드 목록은 비밀값이 아니므로 커밋되는 설정이나 상수. 월드별 캐릭터(`characters.world_id`)는 M1 이후
