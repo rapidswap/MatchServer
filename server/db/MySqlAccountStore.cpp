@@ -1,10 +1,14 @@
 #include "MySqlAccountStore.h"
 #include "mysql/mysql.h"
 #include "db/PasswordHasher.h"
+#include <array>
+#include <string_view>
 
 namespace
 {
 	constexpr unsigned int kErDupEntry = 1062; // ER_DUP_ENTRY: UNIQUE 위반.
+
+	constexpr unsigned int kRequiredSchemaVersion = 2;
 
 	// mysql_stmt_close를 자동으로, 중간 return이 많아서 RAII로 닫는다.
 	struct StmtDeleter
@@ -39,12 +43,62 @@ namespace
 		bind.length = &length;
 	}
 
+	constexpr uint8_t kCharacterCount = 4;
+	constexpr int kMaxNameAttempts = 5;
+
+	// TINYINT UNSIGNED 바인딩 (slot, class_id)
+	void BindUInt8(MYSQL_BIND& bind, uint8_t& value)
+	{
+		bind.buffer_type = MYSQL_TYPE_TINY;
+		bind.buffer = &value;
+		bind.is_unsigned = true;
+	}
+
+	// 소멸할 때 COMMIT이 안 됐으면 ROLLBACK 한다. 중간 return이 많아서 RAII로.
+	class Transaction
+	{
+	public:
+		explicit Transaction(MYSQL* conn) : conn_(conn)
+		{
+		}
+		~Transaction()
+		{
+			if (active_)
+			{
+				mysql_rollback(conn_); // 실패해도 연결이 끊기면 서버가 알아서 롤백 한다.
+			}
+		}
+
+		Transaction(const Transaction&) = delete;
+		Transaction& operator=(const Transaction&) = delete;
+
+		bool Begin()
+		{
+			active_ = (mysql_query(conn_, "START TRANSACTION") == 0);
+			return active_;
+		}
+
+		bool Commit()
+		{
+			if (mysql_commit(conn_)) // 실패하면 true. active_를 그대로 두면 소멸자가 ROOLBACK
+			{
+				return false;
+			}
+			active_ = false;
+			return true;
+		}
+
+	private:
+		MYSQL* conn_;
+		bool active_ = false;
+	};
 }
 
 
 MySqlAccountStore::MySqlAccountStore(DbConfig config, asio::io_context& logicIo)
 	:config_(std::move(config)),logicIo_(logicIo),dbGuard_(asio::make_work_guard(dbIo_))
 {
+	
 }
 
 MySqlAccountStore::~MySqlAccountStore()
@@ -56,7 +110,7 @@ bool MySqlAccountStore::Start()
 {
 	// 스레드를 띄우기 전에 메인 스레드에서 접속한다. 실패를 바로 알 수 있고,
 	// 스레드가 생성되는 시점에서 conn_이 DB 스레드로 넘어간다 (그 뒤로 메인은 안 건드림).
-	if (!Connect())
+	if (!Connect() || !CheckSchemaVersion())
 	{
 		return false;
 	}
@@ -123,54 +177,41 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 
 AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::string& password, const std::string& nickname)
 {
-	// 1) 해시(느림, 그래서 DB스레드에서).
+	// 1) 해시는 트랜잭션 밖에서 한다.
+    // 약 165ms 걸리는데, 그동안 트랜잭션을 열어 두면 행 잠금이 그만큼 길어진다.
 	const std::optional<std::string> hash = HashPassword(password);
 	if (!hash)
 	{
 		return AuthResult::ServerError;
 	}
 
-	// 2) prepare
-	StmtPtr stmt(mysql_stmt_init(conn_));
-	if (!stmt)
+	// 2) 계정 + 캐릭터 4개를 한 트랜잭션으로. 하나라도 실패하면 전부 취소.
+	Transaction transaction(conn_);
+	if (!transaction.Begin())
 	{
-		spdlog::error("[DB] mysql_stmt_init failed: {}", mysql_error(conn_));
+		spdlog::error("[DB] register begin failed: {}", mysql_error(conn_));
 		return AuthResult::ServerError;
 	}
 
-	constexpr std::string_view sql = "INSERT INTO accounts (login_id, password_hash, nickname) VALUES (?, ?, ?)";
-	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
+	uint64_t accountId = 0;
+	const AuthResult accountResult = InsertAccount(loginId, *hash, nickname, accountId);
+	if (accountResult != AuthResult::Ok)
 	{
-		spdlog::error("[DB] register prepare failed: {}", mysql_stmt_error(stmt.get()));
+		return accountResult; // IdTaken / NicknameTaken / ServerError, transaction 소멸자가 ROLLBACK
+	}
+
+	if (!InsertCharacters(accountId))
+	{
+		return AuthResult::ServerError; // 계정 INSERT까지 ROLLBACK, 캐릭터 없는 계정이 남지 않는다
+	}
+
+	if (!transaction.Commit())
+	{
+		spdlog::error("[DB] register commit failed: {}", mysql_error(conn_));
 		return AuthResult::ServerError;
 	}
 
-	// 3) bind: ? 순서대로.
-	MYSQL_BIND params[3] = {}; // 0 초기화는 필수.
-	BindString(params[0], loginId);
-	BindString(params[1], *hash);
-	BindString(params[2], nickname);
-
-	if (mysql_stmt_bind_param(stmt.get(), params)) // 이 함ㅅ수는 실패하면 true.
-	{
-		spdlog::error("[DB] register bind error: {}", mysql_stmt_error(stmt.get()));
-		return AuthResult::ServerError;
-	}
-
-	// 4) execute.
-	if (mysql_stmt_execute(stmt.get())!=0)
-	{
-		if (mysql_stmt_errno(stmt.get()) == kErDupEntry)
-		{
-			// "Duplicate entry '...' for key 'accounts.nickname'": 끝의 키 이름으로 구분.
-			const std::string_view msg = mysql_stmt_error(stmt.get());
-			return msg.ends_with("'accounts.nickname'") ? AuthResult::NicknameTaken : AuthResult::IdTaken;
-		}
-		spdlog::error("[DB] register execute failed ({}): {}", mysql_stmt_errno(stmt.get()), mysql_stmt_error(stmt.get()));
-		return AuthResult::ServerError;
-	}
-
-	spdlog::info("[DB] registered accountId={}", mysql_stmt_insert_id(stmt.get()));
+	spdlog::info("[DB] registered accountId={} with {} characters", accountId, kCharacterCount);
 	return AuthResult::Ok;
 }
 
@@ -278,6 +319,149 @@ void MySqlAccountStore::UpdateLastLogin(uint64_t accountId)
 	}
 }
 
+// 트랜잭션 안에서 호출된다. 해시는 밖에서 받아 온다.
+AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const std::string& hash, const std::string& nickname, uint64_t& outAccountId)
+{
+	StmtPtr stmt(mysql_stmt_init(conn_));
+	if (!stmt)
+	{
+		spdlog::error("[DB] mysql_stmt_init failed: {}", mysql_error(conn_));
+		return AuthResult::ServerError;
+	}
+
+	constexpr std::string_view sql = "INSERT INTO accounts (login_id, password_hash, nickname) VALUES (?, ?, ?)";
+	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
+	{
+		spdlog::error("[DB] register prepare failed: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	MYSQL_BIND params[3] = {};
+	BindString(params[0], loginId);
+	BindString(params[1], hash); // 바뀜 -> *hash -> hash (이제 optional이 아니다.)
+	BindString(params[2], nickname);
+
+	if (mysql_stmt_bind_param(stmt.get(), params))
+	{
+		spdlog::error("[DB] register bind error: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	if (mysql_stmt_execute(stmt.get()) != 0)
+	{
+		if (mysql_stmt_errno(stmt.get()) == kErDupEntry)
+		{
+			// "Duplicate entry '...' for key 'accounts.nickname'": 끝의 키 이름으로 구분
+			const std::string_view msg = mysql_stmt_error(stmt.get());
+			return msg.ends_with("'accounts.nickname'") ? AuthResult::NicknameTaken : AuthResult::IdTaken;
+		}
+		spdlog::error("[DB] register execute failed ({}): {}", mysql_stmt_errno(stmt.get()), mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	outAccountId = mysql_stmt_insert_id(stmt.get()); // ★ 바뀜: 로그 대신 ID를 돌려준다
+	return AuthResult::Ok;
+}
+
+// 트랜잭션 안에서 호출된다. 하나라도 실패하면 false->DoRegister가 전체 ROLLBACK.
+bool MySqlAccountStore::InsertCharacters(uint64_t accountId)
+{
+	StmtPtr stmt(mysql_stmt_init(conn_));
+	if (!stmt)
+	{
+		spdlog::error("[DB] mysql_stmt_init failed: {}", mysql_error(conn_));
+		return false;
+	}
+
+	// prepare는 한 번만 하고, 값만 바꿔 여러 번 execute한다. (SQL 파싱은 한 번만 한다)
+	constexpr std::string_view sql = "INSERT INTO characters (account_id, slot, class_id, name) VALUES (?, ?, ?, ?)";
+
+	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
+	{
+		spdlog::error("[DB] character prepare failed: {}", mysql_stmt_error(stmt.get()));
+		return false;
+	}
+
+	for (uint8_t slot = 0;slot < kCharacterCount;++slot)
+	{
+		uint8_t classId = slot + 1; // 슬롯 0~3 ->클래스 1~4 (BindUInt8 non-const 참조라 변수로)
+		bool inserted = false;
+
+		for (int attempt = 0;attempt < kMaxNameAttempts;++attempt)
+		{
+			const bool lastAttempt = (attempt == kMaxNameAttempts - 1);
+			const std::string name = MakeRandomName(lastAttempt);
+
+			// NAME은 반복마다 새 string이라 주소가 바뀐다. -> 매번 다시 bind
+			MYSQL_BIND params[4] = {};
+			BindUInt64(params[0], accountId);
+			BindUInt8(params[1], slot);
+			BindUInt8(params[2], classId);
+			BindString(params[3], name);
+
+			if (mysql_stmt_bind_param(stmt.get(), params)) // 실패하면 true
+			{
+				spdlog::error("[DB] character bind failed: {}", mysql_stmt_error(stmt.get()));
+				return false;
+			}
+
+			if (mysql_stmt_execute(stmt.get()) == 0)
+			{
+				inserted = true;
+				break;
+			}
+
+			// 이름 중복만 재시도. innoDB는 실패한 이 문장만 취소하고 트랜잭션은 유지한다.
+			const unsigned int err = mysql_stmt_errno(stmt.get());
+			const std::string_view msg = mysql_stmt_error(stmt.get());
+			if (err != kErDupEntry || !msg.ends_with("'characters.name'"))
+			{
+				spdlog::error("[DB] character insert failed ({}): {}", err, msg);
+				return false;
+			}
+
+			spdlog::info("[DB] character name taken, retry ({}/{})", attempt + 1, kMaxNameAttempts);
+		}
+
+		if (!inserted)
+		{
+			spdlog::error("[DB] no free character name for accountId={} slot={}", accountId, slot);
+			return false;
+		}
+
+	}
+	
+	return true;
+}
+
+std::string MySqlAccountStore::MakeRandomName(bool withNumber)
+{
+	static constexpr std::array<std::string_view, 20> kAdjectives = {
+	"용감한", "조용한", "날쌘", "차가운", "뜨거운", "푸른", "붉은", "은빛", "황금빛", "고요한",
+	"사나운", "지혜로운", "떠도는", "잠든", "빛나는", "어두운", "거친", "단단한", "외로운", "빠른" };
+	static constexpr std::array<std::string_view, 20> kNouns = {
+		"늑대", "매", "곰", "여우", "사자", "호랑이", "까마귀", "독수리", "표범", "별",
+		"달", "검", "방패", "바람", "불꽃", "서리", "그림자", "파도", "기사", "사냥꾼" };
+
+
+	// [0, size-1] 균등 분포. rng_() % size를 쓰면 앞쪽 값이 아주 조금 더 자주 나온다(modulo bias)
+	std::uniform_int_distribution<size_t> pickAdj(0, kAdjectives.size() - 1);
+	std::uniform_int_distribution<size_t> PickNoun(0, kNouns.size() - 1);
+
+	std::string name;
+	name += kAdjectives[pickAdj(rng_)];
+	name += kNouns[PickNoun(rng_)];
+
+	if (withNumber)
+	{
+		std::uniform_int_distribution<int> pickNum(10, 99); // 항상 두자리.
+		name += std::to_string(pickNum(rng_));
+	}
+
+	
+	return name;
+}
+
 bool MySqlAccountStore::Connect()
 {
 
@@ -299,5 +483,29 @@ bool MySqlAccountStore::Connect()
 	}
 
 	spdlog::info("[DB] connected (Server {}, charset {})", mysql_get_server_info(conn_), mysql_character_set_name(conn_));
+	return true;
+}
+
+bool MySqlAccountStore::CheckSchemaVersion()
+{
+	// 값이 들어가지 않는 고정 SQL이라 prepared가 아니어도 된다.
+	if (mysql_query(conn_, "SELECT COALESCE(MAX(version),0) FROM schema_migrations") != 0)
+	{
+		spdlog::critical("[DB] schema check failed: {} (run db/migrate.ps1)", mysql_error(conn_));
+		return false;
+	}
+
+	MYSQL_RES* result = mysql_store_result(conn_);
+	MYSQL_ROW row = result ? mysql_fetch_row(result) : nullptr;
+	const unsigned int version = (row && row[0]) ? static_cast<unsigned int>(std::stoul(row[0])) : 0;
+	mysql_free_result(result); // nullptr여도 안전
+
+	if (version < kRequiredSchemaVersion)
+	{
+		spdlog::critical("[DB] schema version {} < required {} (run db/migrate.ps1)", version, kRequiredSchemaVersion);
+		return false;
+	}
+
+	spdlog::info("[DB] schema version {}", version);
 	return true;
 }

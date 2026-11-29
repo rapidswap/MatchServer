@@ -1,6 +1,7 @@
 #pragma once
 #include <asio.hpp>
 #include <thread>
+#include <random>
 #include "logic/IAccountStore.h"
 #include "db/DbConfig.h"
 
@@ -29,6 +30,9 @@ public:
 private:
 	bool Connect();
 
+	// 스키마 마이그레이션 버전을 확인.
+	bool CheckSchemaVersion();
+
 	// 아래는 DB 스레드에서만 호출한다 (블로킹).
 	AuthResult DoRegister(const std::string& loginId, const std::string& password, const std::string& nickname);
 
@@ -38,6 +42,12 @@ private:
 	// 실패해도 로그인은 성공으로 둔다.(부가정보)
 	void UpdateLastLogin(uint64_t accountId);
 
+	AuthResult InsertAccount(const std::string& loginId, const std::string& hash, const std::string& nickname, uint64_t& outAccountId);
+
+	bool InsertCharacters(uint64_t accountId);
+
+	std::string MakeRandomName(bool withNumber);
+
 private:
 	DbConfig config_;
 	asio::io_context& logicIo_;
@@ -45,6 +55,8 @@ private:
 	asio::executor_work_guard<asio::io_context::executor_type> dbGuard_;
 
 	MYSQL* conn_ = nullptr; // DB 스레드 전용 (Start 전/ Stop 후에만 메인 스레드가 안정)
+
+	std::mt19937 rng_{ std::random_device{}() }; // DB전용 스레드.
 
 	std::jthread dbThread_; // 마지막 선언해야 파괴될 때 가장 먼저 join  한다.
 
