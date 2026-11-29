@@ -169,12 +169,11 @@ void GameServer::HandleLogin(const std::shared_ptr<ISession>& session, const nlo
 
 			ps->state = LoginState::LoggedIn;
 			ps->accountId = info.accountId;
-			ps->nickname = info.nickname;
 			sessions_.BindAccount(sessionId, info.accountId);
 
 			spdlog::info("[Logic] session {} login ok accountId={}", sessionId, info.accountId);
 			SendJson(*ps->session, PacketId::S2C_LoginResult,
-				{ {"result", result}, {"accountId", info.accountId}, {"nickname", info.nickname} });
+				{ {"result", result}, {"accountId", info.accountId} });
 		});
 }
 
@@ -182,7 +181,6 @@ void GameServer::HandleRegister(const std::shared_ptr<ISession>& session, const 
 {
 	constexpr size_t kMaxIdLen = 32;
 	constexpr size_t kMaxPasswordLen = 64;
-	constexpr size_t kMaxNicknameLen = 32;
 
 	// 가입은 로그인 전(Connected)에만. 로그인 중이거나 이미 로그인한 연결은 거절
 	PlayerSession* ps = sessions_.Find(session->Id());
@@ -192,17 +190,18 @@ void GameServer::HandleRegister(const std::shared_ptr<ISession>& session, const 
 		return;
 	}
 
-	std::string loginId, password, nickname;
-	if (!GetString(req, "id", kMaxIdLen, loginId) || !GetString(req, "password", kMaxPasswordLen, password) || !GetString(req, "nickname", kMaxNicknameLen, nickname))
+	// "nickname" 필드는 더 이상 읽지 않는다 (예전 클라가 보내도 무시되므로 서버를 먼저 배포해도 된다)
+	std::string loginId, password;
+	if (!GetString(req, "id", kMaxIdLen, loginId) || !GetString(req, "password", kMaxPasswordLen, password))
 	{
 		SendJson(*session, PacketId::S2C_RegisterResult, { {"result",AuthResult::InvalidRequest} });
 		return;
 	}
 
-	spdlog::info("[Logic] session {} register request id={} nickname={}", session->Id(), loginId, nickname);
+	spdlog::info("[Logic] session {} register request id={}", session->Id(), loginId);
 
 	const uint64_t sessionId = session->Id();
-	store_.Register(std::move(loginId), std::move(password), std::move(nickname),
+	store_.Register(std::move(loginId), std::move(password),
 		[this, sessionId](AuthResult result)
 		{
 			PlayerSession* ps = sessions_.Find(sessionId);

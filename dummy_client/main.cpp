@@ -154,9 +154,9 @@ void RunLoginEcho(asio::ip::tcp::socket& socket, int clientNo, const std::string
 	SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, loginReq);
 }
 
-void RunRegister(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw, const std::string& nickname)
+void RunRegister(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
 {
-	SendJsonAndPrint(socket, clientNo, PacketId::C2S_Register, { {"id", id}, {"password", pw}, {"nickname", nickname} });
+	SendJsonAndPrint(socket, clientNo, PacketId::C2S_Register, { {"id", id}, {"password", pw} });
 }
 
 void RunLogin(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
@@ -168,7 +168,7 @@ int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
 	//   모드: normal(기본) | split | split6 | merge | oversize
-	//         register <id> <password> <nickname>
+	//         register <id> <password>
 	//         login    <id> <password>
 	//         loginecho <id> <password>   (로그인 → Echo 3번 → 재로그인 거절 확인)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -192,12 +192,12 @@ int main(int argc, char* argv[])
 		else if (mode == "oversize") RunOversize(socket, clientNo);
 		else if (mode == "register")
 		{
-			if (argc < 6)
+			if (argc < 5)
 			{
-				spdlog::error("usage: dummy_client.exe <no> register <id> <password> <nickname>");
+				spdlog::error("usage: dummy_client.exe <no> register <id> <password>");
 				return 1;
 			}
-			RunRegister(socket, clientNo, argv[3], argv[4], argv[5]);
+			RunRegister(socket, clientNo, argv[3], argv[4]);
 		}
 		else if (mode == "login")
 		{

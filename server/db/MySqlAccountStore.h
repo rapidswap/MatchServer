@@ -24,7 +24,7 @@ public:
 	// 남은 작업을 다 처리하고 스레드 종료 -> 연겨 닫기. 여러 번 불려도 된다.
 	void Stop();
 
-	void Register(std::string loginId, std::string password, std::string nickname, RegisterCallback registerCallback) override;
+	void Register(std::string loginId, std::string password, RegisterCallback registerCallback) override;
 	void Login(std::string loginId, std::string password, LoginCallback loginCallback) override;
 
 private:
@@ -34,7 +34,7 @@ private:
 	bool CheckSchemaVersion();
 
 	// 아래는 DB 스레드에서만 호출한다 (블로킹).
-	AuthResult DoRegister(const std::string& loginId, const std::string& password, const std::string& nickname);
+	AuthResult DoRegister(const std::string& loginId, const std::string& password);
 
 	// 성공하면 outInfo를 채운다.
 	AuthResult DoLogin(const std::string& loginId, const std::string& password, AccountInfo& outInfo);
@@ -42,7 +42,7 @@ private:
 	// 실패해도 로그인은 성공으로 둔다.(부가정보)
 	void UpdateLastLogin(uint64_t accountId);
 
-	AuthResult InsertAccount(const std::string& loginId, const std::string& hash, const std::string& nickname, uint64_t& outAccountId);
+	AuthResult InsertAccount(const std::string& loginId, const std::string& hash, uint64_t& outAccountId);
 
 	bool InsertCharacters(uint64_t accountId);
 

@@ -21,7 +21,7 @@
 ID + 비밀번호, MySQL 계정 DB (2026-11-19 결정, M1에 포함).
 
 1. 클라가 TCP 서버에 연결한다. 이 시점의 Session은 "로그인 전" 상태라 회원가입/로그인 패킷만 받는다
-2. 회원가입: `C2S_Register(id, password, nickname)` -> 서버가 salt를 만들어 비밀번호를 해시하고 `accounts`에 INSERT -> `S2C_RegisterResult`
+2. 회원가입: `C2S_Register(id, password)` -> 서버가 salt를 만들어 비밀번호를 해시하고 `accounts`에 INSERT -> `S2C_RegisterResult`
 3. 로그인: `C2S_Login(id, password)` -> 서버가 `accounts`에서 해시를 읽어 대조 -> `S2C_LoginResult(성공, 플레이어 정보)`
 4. 성공하면 계정을 Session에 붙이고(SessionManager), 이후부터 방 요청을 받는다
 5. 일정 시간(예: 10초) 안에 로그인하지 않으면 서버가 끊는다
@@ -35,17 +35,19 @@ ID + 비밀번호, MySQL 계정 DB (2026-11-19 결정, M1에 포함).
 - DB 접속 정보는 커밋하지 않는 로컬 설정 파일(`config/local*.json` 등)에서 읽는다
 - 중복 로그인 정책(기존 연결을 끊는다), 재접속, 로그아웃 시 저장, 연결 끊긴 유저의 방 정리가 필요하다
 
-테이블 초안:
+테이블 (실제 정의는 `db/migrations/V###__*.sql`, 적용은 `db/migrate.ps1`):
 ```sql
 CREATE TABLE accounts (
   account_id    BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
   login_id      VARCHAR(32)  NOT NULL UNIQUE,
   password_hash VARCHAR(128) NOT NULL,   -- salt와 파라미터를 포함한 해시 문자열
-  nickname      VARCHAR(32)  NOT NULL UNIQUE,
   created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   last_login_at DATETIME     NULL
 );
 ```
+- 2026-11-29: 계정 닉네임(`nickname`) 제거 (V003). 가입은 ID + 비밀번호만 받고, 화면에 보이는 이름은 캐릭터 이름이다
+  - `AuthResult::NicknameTaken = 3`은 언리얼 enum과 번호를 맞추려고 지우지 않고 비워 둔다 (번호 재사용 금지)
+  - 서버는 `nickname` 필드를 무시하므로 서버를 먼저 배포하고 언리얼을 나중에 바꿔도 가입이 깨지지 않는다
 
 ## 4. 데디 서버 연동
 
@@ -83,7 +85,7 @@ CREATE TABLE accounts (
      - `characters(character_id, account_id FK, slot 0~3, class_id, name UNIQUE, level, created_at)`, `UNIQUE(account_id, slot)`
      - 계정 INSERT와 캐릭터 4개 INSERT는 한 트랜잭션 (캐릭터 없는 계정이 생기지 않게). 이름이 겹치면(1062) 새 이름으로 재시도
      - 로그인 후 `C2S_CharacterList` / `S2C_CharacterList`. class_id 숫자와 클래스 이름 매핑은 팀과 맞춘다 (서버는 숫자만 저장)
-     - 계정 닉네임(`accounts.nickname`)은 일단 유지 (원정대 이름처럼 사용)
+     - 계정 닉네임(`accounts.nickname`)은 2026-11-29에 제거 (V003). 이름은 캐릭터 이름만 쓴다
    - 3-D (2026-11-26 추가, 캐릭터 다음으로 순서 변경) 월드(서버) 선택: 로스트아크의 서버 목록처럼 여러 월드를 둘 수 있는 구조로 만들고, 지금은 월드 1개("실리안")만 연다
      - 프로세스는 하나. 세션·방이 `worldId`를 들고 같은 월드끼리만 보인다 (나중에 월드별 프로세스로 떼기 쉽게)
      - 로그인 성공 → `C2S_WorldList` / `S2C_WorldList` → `C2S_SelectWorld` / `S2C_SelectWorldResult` → 상태 `LoggedIn` → `InWorld`. 방 패킷은 `InWorld`에서만 받는다

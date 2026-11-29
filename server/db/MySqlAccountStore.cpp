@@ -8,7 +8,7 @@ namespace
 {
 	constexpr unsigned int kErDupEntry = 1062; // ER_DUP_ENTRY: UNIQUE 위반.
 
-	constexpr unsigned int kRequiredSchemaVersion = 2;
+	constexpr unsigned int kRequiredSchemaVersion = 3; // V003: accounts.nickname 제거
 
 	// mysql_stmt_close를 자동으로, 중간 return이 많아서 RAII로 닫는다.
 	struct StmtDeleter
@@ -148,13 +148,13 @@ void MySqlAccountStore::Stop()
 }
 
 
-void MySqlAccountStore::Register(std::string loginId, std::string password, std::string nickname, RegisterCallback registerCallback)
+void MySqlAccountStore::Register(std::string loginId, std::string password, RegisterCallback registerCallback)
 {
 	// 문자열은 move로 람다에 옮긴다. 이 함수가 리턴한 뒤에도 DB 스레드에서 써야 하므로 참조로 잡으면 안된다.
 
-	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password),nickname=std::move(nickname), registerCallback = std::move(registerCallback)]()mutable
+	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password), registerCallback = std::move(registerCallback)]()mutable
 		{
-			const AuthResult result = DoRegister(loginId, password, nickname);
+			const AuthResult result = DoRegister(loginId, password);
 			asio::post(logicIo_, [registerCallback = std::move(registerCallback),result]
 				{
 					registerCallback(result);
@@ -175,7 +175,7 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 		});
 }
 
-AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::string& password, const std::string& nickname)
+AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::string& password)
 {
 	// 1) 해시는 트랜잭션 밖에서 한다.
     // 약 165ms 걸리는데, 그동안 트랜잭션을 열어 두면 행 잠금이 그만큼 길어진다.
@@ -194,10 +194,10 @@ AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::
 	}
 
 	uint64_t accountId = 0;
-	const AuthResult accountResult = InsertAccount(loginId, *hash, nickname, accountId);
+	const AuthResult accountResult = InsertAccount(loginId, *hash, accountId);
 	if (accountResult != AuthResult::Ok)
 	{
-		return accountResult; // IdTaken / NicknameTaken / ServerError, transaction 소멸자가 ROLLBACK
+		return accountResult; // IdTaken / ServerError, transaction 소멸자가 ROLLBACK
 	}
 
 	if (!InsertCharacters(accountId))
@@ -224,7 +224,7 @@ AuthResult MySqlAccountStore::DoLogin(const std::string& loginId, const std::str
 		return AuthResult::ServerError;
 	}
 
-	constexpr std::string_view sql = "SELECT account_id,password_hash,nickname FROM accounts WHERE login_id = ?";
+	constexpr std::string_view sql = "SELECT account_id,password_hash FROM accounts WHERE login_id = ?";
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
 		spdlog::error("[DB] login prepare failed: {}", mysql_stmt_error(stmt.get()));
@@ -250,14 +250,11 @@ AuthResult MySqlAccountStore::DoLogin(const std::string& loginId, const std::str
 	// 출력: SELECT 컬럼 순서대로.
 	uint64_t accountId = 0;
 	char hashBuf[128 + 1] = {}; // password_hash VARCHAR(128) ascii.
-	char nicknameBuf[32 + 4 + 1] = {}; // nickname VARCHAR(32) utf8mb4 (한 글자 최대 4바이트).
 	unsigned long hashLen = 0;
-	unsigned long nicknameLen = 0;
 
-	MYSQL_BIND result[3] = {};
+	MYSQL_BIND result[2] = {};
 	BindUInt64(result[0], accountId);
 	BindOutString(result[1], hashBuf, sizeof(hashBuf), hashLen);
-	BindOutString(result[2], nicknameBuf, sizeof(nicknameBuf), nicknameLen);
 
 	if (mysql_stmt_bind_result(stmt.get(), result)) // 실패하면 true
 	{
@@ -291,7 +288,6 @@ AuthResult MySqlAccountStore::DoLogin(const std::string& loginId, const std::str
 	}
 
 	outInfo.accountId = accountId;
-	outInfo.nickname.assign(nicknameBuf, nicknameLen);
 
 	UpdateLastLogin(accountId);
 	spdlog::info("[DB] login ok accountId={}", accountId);
@@ -320,7 +316,7 @@ void MySqlAccountStore::UpdateLastLogin(uint64_t accountId)
 }
 
 // 트랜잭션 안에서 호출된다. 해시는 밖에서 받아 온다.
-AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const std::string& hash, const std::string& nickname, uint64_t& outAccountId)
+AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const std::string& hash, uint64_t& outAccountId)
 {
 	StmtPtr stmt(mysql_stmt_init(conn_));
 	if (!stmt)
@@ -329,17 +325,16 @@ AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const st
 		return AuthResult::ServerError;
 	}
 
-	constexpr std::string_view sql = "INSERT INTO accounts (login_id, password_hash, nickname) VALUES (?, ?, ?)";
+	constexpr std::string_view sql = "INSERT INTO accounts (login_id, password_hash) VALUES (?, ?)";
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
 		spdlog::error("[DB] register prepare failed: {}", mysql_stmt_error(stmt.get()));
 		return AuthResult::ServerError;
 	}
 
-	MYSQL_BIND params[3] = {};
+	MYSQL_BIND params[2] = {};
 	BindString(params[0], loginId);
 	BindString(params[1], hash); // 바뀜 -> *hash -> hash (이제 optional이 아니다.)
-	BindString(params[2], nickname);
 
 	if (mysql_stmt_bind_param(stmt.get(), params))
 	{
@@ -351,9 +346,7 @@ AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const st
 	{
 		if (mysql_stmt_errno(stmt.get()) == kErDupEntry)
 		{
-			// "Duplicate entry '...' for key 'accounts.nickname'": 끝의 키 이름으로 구분
-			const std::string_view msg = mysql_stmt_error(stmt.get());
-			return msg.ends_with("'accounts.nickname'") ? AuthResult::NicknameTaken : AuthResult::IdTaken;
+			return AuthResult::IdTaken; // accounts의 UNIQUE는 이제 login_id 하나뿐
 		}
 		spdlog::error("[DB] register execute failed ({}): {}", mysql_stmt_errno(stmt.get()), mysql_stmt_error(stmt.get()));
 		return AuthResult::ServerError;

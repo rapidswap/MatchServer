@@ -19,7 +19,6 @@ struct PlayerSession
 	std::shared_ptr<ISession> session;
 	LoginState state = LoginState::Connected;
 	uint64_t accountId = 0;
-	std::string nickname;
 	std::chrono::steady_clock::time_point connectedAt; // 로그인 타임아웃 기준 (Add에서 기록)
 };
 

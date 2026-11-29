@@ -1,21 +1,15 @@
 #include "MemoryAccountStore.h"
 
-void MemoryAccountStore::Register(std::string loginId, std::string password, std::string nickname, RegisterCallback cb)
+void MemoryAccountStore::Register(std::string loginId, std::string password, RegisterCallback cb)
 {
 	if (accounts_.contains(loginId))
 	{
 		cb(AuthResult::IdTaken);
 		return;
 	}
-	if (nicknames_.contains(nickname))
-	{
-		cb(AuthResult::NicknameTaken);
-		return;
-	}
 
 	const uint64_t id = nextId_++;
-	nicknames_.insert(nickname);
-	accounts_.emplace(std::move(loginId), Account{ id,std::move(password),std::move(nickname) });
+	accounts_.emplace(std::move(loginId), Account{ id,std::move(password) });
 
 	spdlog::info("[AccountStore] registered accountId={}", id);
 	cb(AuthResult::Ok);
@@ -32,5 +26,5 @@ void MemoryAccountStore::Login(std::string loginId, std::string password, LoginC
 
 	const Account& acc = it->second;
 	spdlog::info("[AccountStore] login accountId={}", acc.id);
-	cb(AuthResult::Ok, AccountInfo{ acc.id, acc.nickname });
+	cb(AuthResult::Ok, AccountInfo{ acc.id });
 }
