@@ -221,6 +221,57 @@ void RunCharsNoLogin(asio::ip::tcp::socket& socket, int clientNo)
 	spdlog::error("[client {}] server did NOT close the connection", clientNo);
 }
 
+// 응답의 result 값 (없거나 깨졌으면 -1)
+int ResultOf(const nlohmann::json& resp)
+{
+	if (resp.is_discarded())
+	{
+		return -1;
+	}
+	auto it = resp.find("result");
+	return (it != resp.end() && it->is_number_integer()) ? it->get<int>() : -1;
+}
+
+// 기대한 result인지 PASS/FAIL로 출력하고, 맞으면 true
+bool Expect(int clientNo, const char* step, const nlohmann::json& resp, AuthResult expected)
+{
+	const int got = ResultOf(resp);
+	const bool ok = (got == static_cast<int>(expected));
+	if (ok)
+	{
+		spdlog::info("[client {}] PASS {} (result {})", clientNo, step, got);
+	}
+	else
+	{
+		spdlog::error("[client {}] FAIL {} (expected {}, got {})", clientNo, step, static_cast<int>(expected), got);
+	}
+	return ok;
+}
+
+// 3-D: 로그인 → 월드 목록 → 없는 월드 선택(거절) → 월드 선택 → 재선택(거절) → 캐릭터 목록
+//      → 11초 대기 후 Echo (월드 입장 뒤 로그인 타임아웃에 걸리지 않는지) → 월드 목록(인원 반영)
+void RunWorld(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
+{
+	if (!Expect(clientNo, "login", SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, { {"id", id}, {"password", pw} }), AuthResult::Ok))
+	{
+		return;
+	}
+
+	Expect(clientNo, "world list", SendJsonAndPrint(socket, clientNo, PacketId::C2S_WorldList, nlohmann::json::object()), AuthResult::Ok);
+	Expect(clientNo, "select unknown world 99", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 99} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select world as string", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", "1"} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select world 1", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::Ok);
+	Expect(clientNo, "select world 1 again", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "character list in world", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CharacterList, nlohmann::json::object()), AuthResult::Ok);
+
+	spdlog::info("[client {}] waiting 11s (login timeout is 10s; in-world session must stay)", clientNo);
+	std::this_thread::sleep_for(std::chrono::seconds(11));
+	EchoOnce(socket, clientNo, "still alive after 11s"); // 끊겼으면 여기서 예외 → FAIL
+	spdlog::info("[client {}] PASS no timeout after entering world", clientNo);
+
+	Expect(clientNo, "world list after enter (population >= 1)", SendJsonAndPrint(socket, clientNo, PacketId::C2S_WorldList, nlohmann::json::object()), AuthResult::Ok);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -230,6 +281,7 @@ int main(int argc, char* argv[])
 	//         loginecho <id> <password>   (로그인 → Echo 3번 → 재로그인 거절 확인)
 	//         chars    <id> <password>   (로그인 → 캐릭터 목록)
 	//         charsnologin               (로그인 없이 목록 요청 → 서버가 끊어야 정상)
+	//         world    <id> <password>   (로그인 → 월드 목록·선택 검사 → 11초 대기 → 타임아웃 안 걸리는지)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -286,9 +338,18 @@ int main(int argc, char* argv[])
 			RunChars(socket, clientNo, argv[3], argv[4]);
 		}
 		else if (mode == "charsnologin") RunCharsNoLogin(socket, clientNo);
+		else if (mode == "world")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> world <id> <password>");
+				return 1;
+			}
+			RunWorld(socket, clientNo, argv[3], argv[4]);
+		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world)", mode);
 			return 1;
 		}
 

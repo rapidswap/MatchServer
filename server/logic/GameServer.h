@@ -20,6 +20,8 @@ private:
 	void HandleLogin(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleRegister(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleCharacterList(const std::shared_ptr<ISession>& session);
+	void HandleWorldList(const std::shared_ptr<ISession>& session);
+	void HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	
 
 private:

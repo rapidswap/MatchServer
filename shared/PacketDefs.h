@@ -20,35 +20,41 @@ static_assert(kHeaderSize == 4);
 enum class PacketId : uint16_t
 {
 	// 0 ~ 99:  클라 <-> 서버
-	C2S_Echo			= 1,
-	S2C_Echo			= 2,
+	C2S_Echo				= 1,
+	S2C_Echo				= 2,
 
-	C2S_Register		= 10,  // {"id":"...", "password":"..."}
-	S2C_RegisterResult	= 11,  // {"result":0}
-	C2S_Login			= 12,  // {"id":"...", "password":"..."}
-	S2C_LoginResult		= 13,  // {"result":0, "accountId":1}  (성공일 때만 accountId)
+	C2S_Register			= 10,  // {"id":"...", "password":"..."}
+	S2C_RegisterResult		= 11,  // {"result":0}
+	C2S_Login				= 12,  // {"id":"...", "password":"..."}
+	S2C_LoginResult			= 13,  // {"result":0, "accountId":1}  (성공일 때만 accountId)
 
 	// 로그인 후 (LoggedIn에서만 받음).
-	C2S_CharacterList	= 20, // 계정은 세션의 accountId로 판단 (클라에서 보낸 값을 믿지 않는다).
-	S2C_CharacterList	= 21, // slot 오름차순, 실패면 result만.
+	C2S_CharacterList		= 20, // 계정은 세션의 accountId로 판단 (클라에서 보낸 값을 믿지 않는다).
+	S2C_CharacterList		= 21, // slot 오름차순, 실패면 result만.
 							  // {"result":0, "characters":[{"characterId":1,"slot":0,"classId":1,"name":"...","level":1}]}
 
+	// 월드 선택 (LoggedIn에서만 선택 가능, 선택하면 InWorld)
+	C2S_WorldList			= 30, // 본문 없음.
+	S2C_WorldList			= 31, // {"result":0, "worlds":[{"worldId":1, "name":"루페온", "population":3}]}
+	C2S_SelectWorld			= 32, // {"worldId":1}
+	S2C_SelectWorldResult	= 33, // {"result":0, "worldId":1}  (실패면 result만. 없는 월드·이미 선택함 → InvalidRequest)
+
 	// 100 ~ 199: 데디 -> 서버 
-	D2S_Register		= 100,
-	D2S_Status			= 101,
-	D2S_Result			= 102,
+	D2S_Register			= 100,
+	D2S_Status				= 101,
+	D2S_Result				= 102,
 
 	// 200 ~ 299: 서버 -> 데디
-	S2D_RegisterAck		= 200,
-	S2D_Allocate		= 201,
+	S2D_RegisterAck			= 200,
+	S2D_Allocate			= 201,
 };
 
 enum class AuthResult : uint8_t
 {
-	Ok					= 0,
-	InvalidRequest		= 1, // 필드 누락, 타입 불일치, 길이 초과 (JSON 자체가 깨지면 응답 없이 연결 종료)
-	IdTaken				= 2, // 가입: 이미 있는 아이디.
-	NicknameTaken		= 3, // 사용 안 함 (2026-11-29 계정 닉네임 제거). 언리얼 enum과 번호를 맞추려고 비워 둔다
-	WrongCredentials	= 4, // 로그인: ID가 없거나 비밀번호가 틀림 (구분 안함)
-	ServerError			= 5, // DB 오류 등
+	Ok						= 0,
+	InvalidRequest			= 1, // 필드 누락, 타입 불일치, 길이 초과 (JSON 자체가 깨지면 응답 없이 연결 종료)
+	IdTaken					= 2, // 가입: 이미 있는 아이디.
+	NicknameTaken			= 3, // 사용 안 함 (2026-11-29 계정 닉네임 제거). 언리얼 enum과 번호를 맞추려고 비워 둔다
+	WrongCredentials		= 4, // 로그인: ID가 없거나 비밀번호가 틀림 (구분 안함)
+	ServerError				= 5, // DB 오류 등
 };
