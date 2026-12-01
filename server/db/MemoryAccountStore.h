@@ -8,14 +8,17 @@
 class MemoryAccountStore :public IAccountStore
 {
 public:
-	void Register(std::string loginId, std::string password, RegisterCallback cb) override;
-	void Login(std::string loginId, std::string password, LoginCallback cb) override;
+	virtual void Register(std::string loginId, std::string password, RegisterCallback cb) override;
+	virtual void Login(std::string loginId, std::string password, LoginCallback cb) override;
+
+	virtual void ListCharacters(uint64_t accountId, CharacterListCallback cb) override;
 
 private:
 
 	struct Account
 	{
 		uint64_t id = 0;
+
 		std::string password;
 	};
 

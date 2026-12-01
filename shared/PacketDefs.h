@@ -28,6 +28,11 @@ enum class PacketId : uint16_t
 	C2S_Login			= 12,  // {"id":"...", "password":"..."}
 	S2C_LoginResult		= 13,  // {"result":0, "accountId":1}  (성공일 때만 accountId)
 
+	// 로그인 후 (LoggedIn에서만 받음).
+	C2S_CharacterList	= 20, // 계정은 세션의 accountId로 판단 (클라에서 보낸 값을 믿지 않는다).
+	S2C_CharacterList	= 21, // slot 오름차순, 실패면 result만.
+							  // {"result":0, "characters":[{"characterId":1,"slot":0,"classId":1,"name":"...","level":1}]}
+
 	// 100 ~ 199: 데디 -> 서버 
 	D2S_Register		= 100,
 	D2S_Status			= 101,

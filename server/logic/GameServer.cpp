@@ -83,7 +83,11 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		}
 		break;
 	}
-
+	case PacketId::C2S_CharacterList:
+	{
+		HandleCharacterList(session); // 본문은 읽지 않는다 (계정은 세션에서 꺼냄).
+		break;
+	}
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
 		break;
@@ -210,5 +214,49 @@ void GameServer::HandleRegister(const std::shared_ptr<ISession>& session, const 
 				return; // 결과 오기 전에 끊김
 			}
 			SendJson(*ps->session, PacketId::S2C_RegisterResult, { {"result", result} });
+		});
+}
+
+void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || playerSession->state != LoginState::LoggedIn)
+	{
+		return; // OnPacket에서 이미 걸렀지만, 이 함수만 따로 불러도 안전.
+	}
+
+	const uint64_t sessionId = session->Id();
+	const uint64_t accountId = playerSession->accountId; // 클라가 보낸 값이 아니라 로그인 때 세션에 붙인 값.
+
+	spdlog::info("[Logic] session {} character list request accountId={}", sessionId, accountId);
+
+	store_.ListCharacters(accountId,
+		[this, sessionId, accountId](AuthResult result, std::vector<CharacterInfo>characters)
+		{
+			PlayerSession* playerSession = sessions_.Find(sessionId);
+			if (!playerSession || playerSession->accountId != accountId)
+			{
+				return; // 결과가 오기 전에 끊겼거나, 이 세션의 계정이 바뀌었다.
+			}
+
+			if (result != AuthResult::Ok)
+			{
+				SendJson(*playerSession->session, PacketId::S2C_CharacterList, { {"result",result} });
+				return;
+			}
+
+			nlohmann::json list = nlohmann::json::array();
+			for (const CharacterInfo& c : characters)
+			{
+				list.push_back({
+					{"characterId",c.characterId},
+					{"slot",c.slot},
+					{"classId",c.classId},
+					{"name",c.name},
+					{"level",c.level}
+					});
+			}
+
+			SendJson(*playerSession->session, PacketId::S2C_CharacterList, { {"result",result},{"characters",std::move(list)} });
 		});
 }

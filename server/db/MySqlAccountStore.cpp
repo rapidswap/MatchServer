@@ -54,6 +54,14 @@ namespace
 		bind.is_unsigned = true;
 	}
 
+	// SMALLINT UNSIGNED 바인딩 (level)
+	void BindUInt16(MYSQL_BIND& bind, uint16_t& value)
+	{
+		bind.buffer_type = MYSQL_TYPE_SHORT;
+		bind.buffer = &value;
+		bind.is_unsigned = true;
+	}
+
 	// 소멸할 때 COMMIT이 안 됐으면 ROLLBACK 한다. 중간 return이 많아서 RAII로.
 	class Transaction
 	{
@@ -171,6 +179,19 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 			asio::post(logicIo_, [loginCallback = std::move(loginCallback),result,info=std::move(info)]
 				{
 					loginCallback(result,std::move(info));
+				});
+		});
+}
+
+void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback)
+{
+	asio::post(dbIo_, [this, accountId, characterListCallback = std::move(characterListCallback)]() mutable
+		{
+			std::vector<CharacterInfo> characters;
+			const AuthResult result = DoListCharacters(accountId, characters);
+			asio::post(logicIo_, [characterListCallback = std::move(characterListCallback), result, characters = std::move(characters)]() mutable
+				{
+					characterListCallback(result, std::move(characters));
 				});
 		});
 }
@@ -453,6 +474,94 @@ std::string MySqlAccountStore::MakeRandomName(bool withNumber)
 
 	
 	return name;
+}
+
+AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<CharacterInfo>& out)
+{
+	out.clear();
+
+	StmtPtr stmt(mysql_stmt_init(conn_));
+	if (!stmt)
+	{
+		spdlog::error("[DB] mysql_stmt_init failed: {}", mysql_error(conn_));
+		return AuthResult::ServerError;
+	}
+
+	constexpr std::string_view sql = "SELECT character_id, slot, class_id, name, level FROM characters WHERE account_id = ? ORDER BY slot";
+	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
+	{
+		spdlog::error("[DB] character list prepare failed: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	// 입력: accountId.
+	MYSQL_BIND param[1] = {};
+	BindUInt64(param[0], accountId);
+	if (mysql_stmt_bind_param(stmt.get(), param))
+	{
+		spdlog::error("[DB] character list bind param failed: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+
+	if (mysql_stmt_execute(stmt.get()) != 0)
+	{
+		spdlog::error("[DB] character list execute failed ({}): {}", mysql_stmt_errno(stmt.get()), mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+
+	// 출력: SELECT 컬럼 순서대로, fetch할 때마다 이 변수들이 다음 행 값을 덮어써진다.
+	uint64_t characterId = 0;
+	uint8_t slot = 0;
+	uint8_t classId = 0;
+	char nameBuf[32 * 4 + 1] = {}; // VARCHAR(32) utf8mb4: 글자당 최대 4바이트.
+	unsigned long nameLen = 0;
+	uint16_t level = 0;
+
+	MYSQL_BIND result[5] = {};
+	BindUInt64(result[0], characterId);
+	BindUInt8(result[1], slot);
+	BindUInt8(result[2], classId);
+	BindOutString(result[3], nameBuf, sizeof(nameBuf), nameLen);
+	BindUInt16(result[4], level);
+
+	if (mysql_stmt_bind_result(stmt.get(), result))
+	{
+		spdlog::error("[DB] character list bind result failed: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	if (mysql_stmt_store_result(stmt.get()) != 0)
+	{
+		spdlog::error("[DB] character list store result failed: {}", mysql_stmt_error(stmt.get()));
+		return AuthResult::ServerError;
+	}
+
+	out.reserve(static_cast<size_t>(mysql_stmt_num_rows(stmt.get())));
+
+	int fetch = 0;
+	while ((fetch = mysql_stmt_fetch(stmt.get())) == 0)
+	{
+		CharacterInfo info;
+		info.characterId = characterId;
+		info.slot = slot;
+		info.classId = classId;
+		info.name.assign(nameBuf, nameLen);
+		info.level = level;
+		out.push_back(std::move(info));
+	}
+
+	if (fetch != MYSQL_NO_DATA)
+	{
+		// 1: 에러, MYSQL_DATA_TRUNCATED: 버퍼가 작음 (스키마와 버퍼 크기 불일치 = 버그)
+		spdlog::error("[DB] character list fetch failed ({}): {}", fetch, mysql_stmt_error(stmt.get()));
+		out.clear();
+		return AuthResult::ServerError;
+	}
+
+	spdlog::info("[DB] character list accountId={} count={}", accountId, out.size());
+	return AuthResult::Ok;
 }
 
 bool MySqlAccountStore::Connect()

@@ -19,6 +19,8 @@ public:
 private:
 	void HandleLogin(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleRegister(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	void HandleCharacterList(const std::shared_ptr<ISession>& session);
+	
 
 private:
 	IAccountStore& store_;

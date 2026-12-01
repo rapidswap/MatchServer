@@ -24,8 +24,10 @@ public:
 	// 남은 작업을 다 처리하고 스레드 종료 -> 연겨 닫기. 여러 번 불려도 된다.
 	void Stop();
 
-	void Register(std::string loginId, std::string password, RegisterCallback registerCallback) override;
-	void Login(std::string loginId, std::string password, LoginCallback loginCallback) override;
+	virtual void Register(std::string loginId, std::string password, RegisterCallback registerCallback) override;
+	virtual void Login(std::string loginId, std::string password, LoginCallback loginCallback) override;
+
+	virtual void ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback) override;
 
 private:
 	bool Connect();
@@ -47,6 +49,9 @@ private:
 	bool InsertCharacters(uint64_t accountId);
 
 	std::string MakeRandomName(bool withNumber);
+
+	// 성공하면 out을 slot 순서로 채운다. 실패하면 out은 비어있다.
+	AuthResult DoListCharacters(uint64_t accountId, std::vector<CharacterInfo>& out);
 
 private:
 	DbConfig config_;

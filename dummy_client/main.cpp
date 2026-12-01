@@ -119,6 +119,17 @@ nlohmann::json SendJsonAndPrint(asio::ip::tcp::socket& socket, int clientNo, Pac
 	return resp;
 }
 
+// 응답이 {"result":0, ...}이면 true
+bool IsOk(const nlohmann::json& resp)
+{
+	if (resp.is_discarded())
+	{
+		return false;
+	}
+	auto it = resp.find("result");
+	return it != resp.end() && it->is_number() && it->get<int>() == static_cast<int>(AuthResult::Ok);
+}
+
 // Echo 하나를 보내고 응답을 받아 출력한다.
 void EchoOnce(asio::ip::tcp::socket& socket, int clientNo, const std::string& msg)
 {
@@ -164,6 +175,52 @@ void RunLogin(asio::ip::tcp::socket& socket, int clientNo, const std::string& id
 	SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, { {"id", id}, {"password", pw} });
 }
 
+// 3-C-2: 로그인 → 캐릭터 목록 요청 → 캐릭터를 한 줄씩 출력
+void RunChars(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
+{
+	nlohmann::json loginResp = SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, { {"id", id}, {"password", pw} });
+	if (!IsOk(loginResp))
+	{
+		spdlog::warn("[client {}] login failed, stop", clientNo);
+		return;
+	}
+
+	// 서버는 본문을 읽지 않는다. 남의 accountId를 넣어 보내도 내 캐릭터가 와야 정상 (변조 무시 확인)
+	nlohmann::json resp = SendJsonAndPrint(socket, clientNo, PacketId::C2S_CharacterList, { {"accountId", 999999} });
+	if (!IsOk(resp))
+	{
+		spdlog::warn("[client {}] character list failed", clientNo);
+		return;
+	}
+
+	auto it = resp.find("characters");
+	if (it == resp.end() || !it->is_array())
+	{
+		spdlog::error("[client {}] no characters array", clientNo);
+		return;
+	}
+
+	spdlog::info("[client {}] characters count={}", clientNo, it->size());
+	for (const auto& c : *it)
+	{
+		spdlog::info("[client {}]   slot={} classId={} level={} characterId={} name={}", clientNo,
+			c.value("slot", -1), c.value("classId", -1), c.value("level", -1),
+			c.value("characterId", uint64_t{ 0 }), c.value("name", std::string{}));
+	}
+}
+
+// 로그인 없이 목록 요청 → 서버가 끊어야 정상 (RunOversize와 같은 확인 방식)
+void RunCharsNoLogin(asio::ip::tcp::socket& socket, int clientNo)
+{
+	auto pkt = MakePacket(PacketId::C2S_CharacterList, "{}");
+	asio::write(socket, asio::buffer(pkt));
+	spdlog::info("[client {}] sent character list without login", clientNo);
+
+	uint8_t dummy;
+	asio::read(socket, asio::buffer(&dummy, 1)); // 끊겼으면 여기서 예외
+	spdlog::error("[client {}] server did NOT close the connection", clientNo);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -171,6 +228,8 @@ int main(int argc, char* argv[])
 	//         register <id> <password>
 	//         login    <id> <password>
 	//         loginecho <id> <password>   (로그인 → Echo 3번 → 재로그인 거절 확인)
+	//         chars    <id> <password>   (로그인 → 캐릭터 목록)
+	//         charsnologin               (로그인 없이 목록 요청 → 서버가 끊어야 정상)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -217,9 +276,19 @@ int main(int argc, char* argv[])
 			}
 			RunLoginEcho(socket, clientNo, argv[3], argv[4]);
 		}
+		else if (mode == "chars")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> chars <id> <password>");
+				return 1;
+			}
+			RunChars(socket, clientNo, argv[3], argv[4]);
+		}
+		else if (mode == "charsnologin") RunCharsNoLogin(socket, clientNo);
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin)", mode);
 			return 1;
 		}
 

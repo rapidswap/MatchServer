@@ -71,7 +71,11 @@ CREATE TABLE accounts (
 
 - D2S_Register=100, D2S_Status=101, D2S_Result=102
 - S2D_RegisterAck=200, S2D_Allocate=201
-- 클라 <-> 서버(로그인, 방, 매칭) 패킷 ID는 이 저장소에서 정의한다 (미정)
+- 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
+  - 1~2: Echo (테스트)
+  - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`
+  - 20~21: 캐릭터 `C2S_CharacterList`/`S2C_CharacterList` (2026-12-01). 요청 본문은 읽지 않고 세션의 accountId로 조회한다 (클라가 보낸 계정 값은 믿지 않는다)
+  - 30번대: 월드 선택 예정 (3-D). 방, 매칭은 그 뒤 (미정)
 
 ## 6. 구현 순서
 
@@ -85,6 +89,7 @@ CREATE TABLE accounts (
      - `characters(character_id, account_id FK, slot 0~3, class_id, name UNIQUE, level, created_at)`, `UNIQUE(account_id, slot)`
      - 계정 INSERT와 캐릭터 4개 INSERT는 한 트랜잭션 (캐릭터 없는 계정이 생기지 않게). 이름이 겹치면(1062) 새 이름으로 재시도
      - 로그인 후 `C2S_CharacterList` / `S2C_CharacterList`. class_id 숫자와 클래스 이름 매핑은 팀과 맞춘다 (서버는 숫자만 저장)
+     - 2026-12-01: 서버 쪽 완료 (3-C-1 자동 생성, 3-C-2 목록 조회). 언리얼 `EKNetSubsystem` 연동은 남음
      - 계정 닉네임(`accounts.nickname`)은 2026-11-29에 제거 (V003). 이름은 캐릭터 이름만 쓴다
    - 3-D (2026-11-26 추가, 캐릭터 다음으로 순서 변경) 월드(서버) 선택: 로스트아크의 서버 목록처럼 여러 월드를 둘 수 있는 구조로 만들고, 지금은 월드 1개("실리안")만 연다
      - 프로세스는 하나. 세션·방이 `worldId`를 들고 같은 월드끼리만 보인다 (나중에 월드별 프로세스로 떼기 쉽게)
