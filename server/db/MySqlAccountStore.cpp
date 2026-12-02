@@ -162,7 +162,7 @@ void MySqlAccountStore::Register(std::string loginId, std::string password, Regi
 
 	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password), registerCallback = std::move(registerCallback)]()mutable
 		{
-			const AuthResult result = DoRegister(loginId, password);
+			const AuthResult result = EnsureConnected() ? DoRegister(loginId, password) : AuthResult::ServerError;
 			asio::post(logicIo_, [registerCallback = std::move(registerCallback),result]
 				{
 					registerCallback(result);
@@ -175,7 +175,7 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password), loginCallback = std::move(loginCallback)]()mutable
 		{
 			AccountInfo info;
-			const AuthResult result = DoLogin(loginId, password, info);
+			const AuthResult result = EnsureConnected() ? DoLogin(loginId, password, info) : AuthResult::ServerError;
 			asio::post(logicIo_, [loginCallback = std::move(loginCallback),result,info=std::move(info)]
 				{
 					loginCallback(result,std::move(info));
@@ -188,7 +188,7 @@ void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback
 	asio::post(dbIo_, [this, accountId, characterListCallback = std::move(characterListCallback)]() mutable
 		{
 			std::vector<CharacterInfo> characters;
-			const AuthResult result = DoListCharacters(accountId, characters);
+			const AuthResult result = EnsureConnected() ? DoListCharacters(accountId, characters) : AuthResult::ServerError;
 			asio::post(logicIo_, [characterListCallback = std::move(characterListCallback), result, characters = std::move(characters)]() mutable
 				{
 					characterListCallback(result, std::move(characters));
@@ -562,6 +562,31 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 
 	spdlog::info("[DB] character list accountId={} count={}", accountId, out.size());
 	return AuthResult::Ok;
+}
+
+bool MySqlAccountStore::EnsureConnected()
+{
+	if (conn_ && mysql_ping(conn_) == 0)
+	{
+		return true; // 살아있음을 확인.
+	}
+
+	if (conn_)
+	{
+		// wait_timeout(기본 8시간) MySQL 재시작, 네트워크 끊김 등.
+		spdlog::warn("[DB] connection lost({}), reconnecting", mysql_error(conn_));
+		mysql_close(conn_); // Connect()가 mysql_init을 새로 하므로 먼저 닫아야 새지 않는다.
+		conn_ = nullptr;
+	}
+
+	if (!Connect())
+	{
+		spdlog::warn("[DB] reconnect failed");
+		return false;
+	}
+
+	spdlog::info("[DB] reconnected");
+	return true;
 }
 
 bool MySqlAccountStore::Connect()

@@ -32,6 +32,9 @@ public:
 private:
 	bool Connect();
 
+	// DB 스레드에서만 호출. 연결이 끊겼으면 다시 연결한다. 실패하면 false.
+	bool EnsureConnected();
+
 	// 스키마 마이그레이션 버전을 확인.
 	bool CheckSchemaVersion();
 
