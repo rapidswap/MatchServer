@@ -272,6 +272,38 @@ void RunWorld(asio::ip::tcp::socket& socket, int clientNo, const std::string& id
 	Expect(clientNo, "world list after enter (population >= 1)", SendJsonAndPrint(socket, clientNo, PacketId::C2S_WorldList, nlohmann::json::object()), AuthResult::Ok);
 }
 
+// 5-A: 로그인 → 월드 전 선택(거절) → 월드 선택 → 캐릭터 목록 → 잘못된 ID들(거절) → 내 캐릭터 선택 → 다른 캐릭터로 변경
+void RunSelectChar(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
+{
+	if (!Expect(clientNo, "login", SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, { {"id", id}, {"password", pw} }), AuthResult::Ok))
+	{
+		return;
+	}
+
+	// 캐릭터 ID를 알아야 하므로 목록은 월드 선택 전에 먼저 받는다 (지금은 LoggedIn에서도 목록 허용)
+	nlohmann::json listResp = SendJsonAndPrint(socket, clientNo, PacketId::C2S_CharacterList, nlohmann::json::object());
+	auto chars = listResp.find("characters");
+	if (!IsOk(listResp) || chars == listResp.end() || !chars->is_array() || chars->size() < 2)
+	{
+		spdlog::error("[client {}] FAIL need at least 2 characters", clientNo);
+		return;
+	}
+	const uint64_t firstId = (*chars)[0].value("characterId", uint64_t{ 0 });
+	const uint64_t secondId = (*chars)[1].value("characterId", uint64_t{ 0 });
+
+	Expect(clientNo, "select before world", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", firstId} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select world 1", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::Ok);
+
+	Expect(clientNo, "select missing field", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, nlohmann::json::object()), AuthResult::InvalidRequest);
+	Expect(clientNo, "select id as string", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", std::to_string(firstId)} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select id 0", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", 0} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select id -1", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", -1} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select not-owned id 999999", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", 999999} }), AuthResult::InvalidRequest);
+
+	Expect(clientNo, "select my first character", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", firstId} }), AuthResult::Ok);
+	Expect(clientNo, "change to my second character", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", secondId} }), AuthResult::Ok);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -282,6 +314,7 @@ int main(int argc, char* argv[])
 	//         chars    <id> <password>   (로그인 → 캐릭터 목록)
 	//         charsnologin               (로그인 없이 목록 요청 → 서버가 끊어야 정상)
 	//         world    <id> <password>   (로그인 → 월드 목록·선택 검사 → 11초 대기 → 타임아웃 안 걸리는지)
+	//         selectchar <id> <password> (5-A: 캐릭터 선택 거절·성공·변경 검사)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -347,9 +380,18 @@ int main(int argc, char* argv[])
 			}
 			RunWorld(socket, clientNo, argv[3], argv[4]);
 		}
+		else if (mode == "selectchar")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> selectchar <id> <password>");
+				return 1;
+			}
+			RunSelectChar(socket, clientNo, argv[3], argv[4]);
+		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar)", mode);
 			return 1;
 		}
 

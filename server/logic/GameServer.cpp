@@ -3,6 +3,8 @@
 #include "logic/IAccountStore.h"
 #include "logic/World.h"
 
+#include <algorithm>
+
 namespace
 {
 	void SendJson(ISession& session, PacketId id, const nlohmann::json& j)
@@ -30,6 +32,20 @@ namespace
 			return false;
 		}
 		out = s;
+
+		return true;
+	}
+	
+	// 본문을 Json 객체로 파싱. 깨졌으면 연결을 끊고 false (응답은 보내지 않는다.)
+	bool ParseObject(ISession& session, PacketId packetId, const std::vector<uint8_t>& body, nlohmann::json& out)
+	{
+		out = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
+		if (out.is_discarded() || !out.is_object())
+		{
+			spdlog::warn("[Logic] session {} bad json (id={})", session.Id(), static_cast<uint16_t>(packetId));
+			session.Disconnect();
+			return false;
+		}
 
 		return true;
 	}
@@ -64,14 +80,11 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 
 	case PacketId::C2S_Register:
-
 	case PacketId::C2S_Login:
 	{
-		nlohmann::json req = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
-		if (req.is_discarded() || !req.is_object())
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
 		{
-			spdlog::warn("[Logic] session {} bad json (id={})", session->Id(), static_cast<uint16_t>(id));
-			session->Disconnect();
 			return;
 		}
 
@@ -94,13 +107,12 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 
 	case PacketId::C2S_SelectWorld:
 	{
-		nlohmann::json req = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
-		if (req.is_discarded() || !req.is_object())
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
 		{
-			spdlog::warn("[Logic] session {} bad json (id={})", session->Id(), static_cast<uint16_t>(id));
-			session->Disconnect();
 			return;
 		}
+
 		HandleSelectWorld(session, req);
 		break;
 	}
@@ -108,6 +120,18 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 	case PacketId::C2S_WorldList:
 		HandleWorldList(session);
 		break;
+
+	case PacketId::C2S_SelectCharacter:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleSelectCharacter(session, req);
+		break;
+	}
 
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
@@ -262,7 +286,7 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 
 			if (result != AuthResult::Ok)
 			{
-				SendJson(*playerSession->session, PacketId::S2C_CharacterList, { {"result",result} });
+				SendJson(*playerSession->session, PacketId::S2C_CharacterListResult, { {"result",result} });
 				return;
 			}
 
@@ -278,7 +302,7 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 					});
 			}
 
-			SendJson(*playerSession->session, PacketId::S2C_CharacterList, { {"result",result},{"characters",std::move(list)} });
+			SendJson(*playerSession->session, PacketId::S2C_CharacterListResult, { {"result",result},{"characters",std::move(list)} });
 		});
 }
 
@@ -329,4 +353,71 @@ void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, con
 	spdlog::info("[Logic] session {} accountId={} entered world {}", session->Id(), playerSession->accountId, world->id);
 
 	SendJson(*session, PacketId::S2C_SelectWorldResult, { {"result",AuthResult::Ok},{"worldId",world->id} });
+}
+
+void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || playerSession->state != LoginState::InWorld || playerSession->roomId != 0)
+	{
+		// 월드를 아직 안 골랐거나 방안에서 캐릭터를 바꾸려함.
+		SendJson(*session, PacketId::S2C_SelectCharacterResult, { {"result",AuthResult::InvalidRequest} });
+		return;
+	}
+	
+	// 음수, 문자열, 0은 거른다. 양수 Json 정수는 unsigned로 파싱된다.
+	auto it = req.find("characterId");
+	if (it == req.end() || !it->is_number_unsigned() || it->get<uint64_t>() == 0)
+	{
+		SendJson(*session, PacketId::S2C_SelectCharacterResult, { {"result",AuthResult::InvalidRequest} });
+		return;
+	}
+
+	const uint64_t characterId = it->get<uint64_t>();
+	const uint64_t sessionId = session->Id();
+	const uint64_t accountId = playerSession->accountId;
+
+	store_.ListCharacters(accountId,
+		[this, sessionId, accountId, characterId](AuthResult result, std::vector<CharacterInfo>characters)
+		{
+			PlayerSession* playerSession = sessions_.Find(sessionId);
+			if (!playerSession || playerSession->accountId != accountId)
+			{
+				return; // 결과가 오기전에 끊겼거나 계정이 바뀜.
+			}
+
+			if (result != AuthResult::Ok)
+			{
+				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result",result} });
+				return;
+			}
+			
+			// DB를 기다리는 사이에 방에 들어갔다면 캐릭터를 바꾸면 안된다.
+			if (playerSession->state != LoginState::InWorld || playerSession->roomId != 0)
+			{
+				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
+				return;
+			}
+
+
+			auto found = std::find_if(characters.begin(), characters.end(),
+				[characterId](const CharacterInfo& characterInfo)
+				{
+					return characterInfo.characterId == characterId;
+				});
+
+			if (found == characters.end())
+			{
+				spdlog::warn("[Logic] session {} accountId={} select not-owned character {}", sessionId, accountId, characterId);
+				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
+				return;
+			}
+
+			playerSession->character = std::move(*found);
+			spdlog::info("[Logic] session {} accountId={} selected character {} ({})",
+				sessionId, accountId, characterId, playerSession->character.name);
+
+			SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult,
+				{ {"result", AuthResult::Ok}, {"characterId", characterId} });
+		});
 }

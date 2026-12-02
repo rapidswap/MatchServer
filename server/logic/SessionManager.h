@@ -1,4 +1,7 @@
 #pragma once
+
+#include "IAccountStore.h"
+
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -27,7 +30,9 @@ struct PlayerSession
 	LoginState state = LoginState::Connected;
 	uint64_t accountId = 0;
 	uint64_t worldId = 0;
-	std::chrono::steady_clock::time_point connectedAt; // 로그인 타임아웃 기준 (Add에서 기록)
+	uint64_t roomId = 0;									// 0이면 방없음.
+	CharacterInfo character;									// characterId == 0 이면 아직 안 고름.
+	std::chrono::steady_clock::time_point connectedAt;		// 로그인 타임아웃 기준 (Add에서 기록)
 };
 
 class SessionManager

@@ -22,7 +22,7 @@ private:
 	void HandleCharacterList(const std::shared_ptr<ISession>& session);
 	void HandleWorldList(const std::shared_ptr<ISession>& session);
 	void HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
-	
+	void HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 private:
 	IAccountStore& store_;
