@@ -304,6 +304,52 @@ void RunSelectChar(asio::ip::tcp::socket& socket, int clientNo, const std::strin
 	Expect(clientNo, "change to my second character", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", secondId} }), AuthResult::Ok);
 }
 
+// 5-B: 방 생성·목록. 같은 서버에서 두 번 돌리면 두 번째 목록도 방 1개여야 한다 (첫 연결이 끊길 때 방이 지워졌는지)
+void RunRoom(asio::ip::tcp::socket& socket, int clientNo, const std::string& id, const std::string& pw)
+{
+	if (!Expect(clientNo, "login", SendJsonAndPrint(socket, clientNo, PacketId::C2S_Login, { {"id", id}, {"password", pw} }), AuthResult::Ok))
+	{
+		return;
+	}
+
+	nlohmann::json listResp = SendJsonAndPrint(socket, clientNo, PacketId::C2S_CharacterList, nlohmann::json::object());
+	auto chars = listResp.find("characters");
+	if (!IsOk(listResp) || chars == listResp.end() || !chars->is_array() || chars->empty())
+	{
+		spdlog::error("[client {}] FAIL need at least 1 character", clientNo);
+		return;
+	}
+	const uint64_t characterId = (*chars)[0].value("characterId", uint64_t{ 0 });
+
+	// RoomResult와 AuthResult는 0, 1 번호가 같아서 Expect를 그대로 쓴다
+	Expect(clientNo, "room list before world", SendJsonAndPrint(socket, clientNo, PacketId::C2S_RoomList, nlohmann::json::object()), AuthResult::InvalidRequest);
+	Expect(clientNo, "select world 1", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::Ok);
+	Expect(clientNo, "create before character select", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, { {"title", "카멘 4관"} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select character", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectCharacter, { {"characterId", characterId} }), AuthResult::Ok);
+
+	Expect(clientNo, "create missing title", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, nlohmann::json::object()), AuthResult::InvalidRequest);
+	Expect(clientNo, "create empty title", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, { {"title", ""} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "create 65-byte title", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, { {"title", std::string(65, 'a')} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "create 64-byte title", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, { {"title", std::string(64, 'a')} }), AuthResult::Ok);
+	Expect(clientNo, "create again while in room", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CreateRoom, { {"title", "카멘 4관"} }), AuthResult::InvalidRequest);
+
+	nlohmann::json roomList = SendJsonAndPrint(socket, clientNo, PacketId::C2S_RoomList, nlohmann::json::object());
+	if (!Expect(clientNo, "room list", roomList, AuthResult::Ok))
+	{
+		return;
+	}
+	auto rooms = roomList.find("rooms");
+	const size_t count = (rooms != roomList.end() && rooms->is_array()) ? rooms->size() : 0;
+	if (count == 1 && (*rooms)[0].value("memberCount", 0) == 1 && !(*rooms)[0].value("hostName", std::string{}).empty())
+	{
+		spdlog::info("[client {}] PASS room list has exactly my room (host={})", clientNo, (*rooms)[0].value("hostName", std::string{}));
+	}
+	else
+	{
+		spdlog::error("[client {}] FAIL room list count={} (expected 1 room with 1 member and a host name)", clientNo, count);
+	}
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -315,6 +361,7 @@ int main(int argc, char* argv[])
 	//         charsnologin               (로그인 없이 목록 요청 → 서버가 끊어야 정상)
 	//         world    <id> <password>   (로그인 → 월드 목록·선택 검사 → 11초 대기 → 타임아웃 안 걸리는지)
 	//         selectchar <id> <password> (5-A: 캐릭터 선택 거절·성공·변경 검사)
+	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -389,9 +436,18 @@ int main(int argc, char* argv[])
 			}
 			RunSelectChar(socket, clientNo, argv[3], argv[4]);
 		}
+		else if (mode == "room")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> room <id> <password>");
+				return 1;
+			}
+			RunRoom(socket, clientNo, argv[3], argv[4]);
+		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room)", mode);
 			return 1;
 		}
 

@@ -41,6 +41,14 @@ enum class PacketId : uint16_t
 	C2S_SelectWorld				= 32, // {"worldId":1}
 	S2C_SelectWorldResult		= 33, // {"result":0, "worldId":1}  (실패면 result만. 없는 월드·이미 선택함 → InvalidRequest)
 
+	// 방 (InWorld + 캐릭터 선택 후, 파티방은 월드 공용이라 월드로 거르지 않는다.)
+	C2S_RoomList				= 40, // 본문 없음. 목록은 InWorld면 받을 수 있다 (캐릭터 선택 전이어도)
+	S2C_RoomListResult			= 41, // {"result":0, "rooms":[{"roomId":1,"title":"...","hostName":"...","memberCount":1, "maxMembers":4}]}
+	C2S_CreateRoom				= 42, // {"title":"..."} (1~64바이트).
+	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","maxMembers":4,
+	                                  // "members":[{"characterId":21,"name":"...","classId":1,"level":1,"worldId":1,"isHost":true}]}}
+
+
 	// 100 ~ 199: 데디 -> 서버 
 	D2S_Register				= 100,
 	D2S_Status					= 101,
@@ -59,4 +67,13 @@ enum class AuthResult : uint8_t
 	NicknameTaken			= 3, // 사용 안 함 (2026-11-29 계정 닉네임 제거). 언리얼 enum과 번호를 맞추려고 비워 둔다
 	WrongCredentials		= 4, // 로그인: ID가 없거나 비밀번호가 틀림 (구분 안함)
 	ServerError				= 5, // DB 오류 등
+};
+
+enum class RoomResult : uint8_t
+{
+	Ok = 0,
+	InvalidRequest = 1, // 월드·캐릭터 안 고름, 이미 방에 있음, 제목 길이
+	ServerError = 5,
+	RoomNotFound = 10, // 5-C
+	RoomFull = 11, // 5-C
 };

@@ -49,6 +49,36 @@ namespace
 
 		return true;
 	}
+
+	// 방 기능을 쓸 수 있는 상태: 월드에 들어갔고 캐릭터를 골랐다.
+	bool CanUseRoom(const PlayerSession& playerSession)
+	{
+		return playerSession.state == LoginState::InWorld && playerSession.character.characterId != 0;
+	}
+
+	RoomMember MakeMember(const PlayerSession& playerSession)
+	{
+		return RoomMember{ playerSession.session->Id(), playerSession.character.characterId,playerSession.character.name,playerSession.character.classId,playerSession.character.level,playerSession.worldId };
+	}
+
+	// 방 전체 상태 (생성/일정 결과, RoomUpdate에서 같이 쓴다). sessionId는 내보내지 않는다.
+	nlohmann::json RoomToJson(const Room& room)
+	{
+		nlohmann::json members = nlohmann::json::array();
+		for (const RoomMember& member : room.members)
+		{
+			members.push_back({
+				{"characterId", member.characterId},
+				{"name", member.name},
+				{"classId", member.classId},
+				{"level", member.level},
+				{"worldId", member.worldId},
+				{"isHost", member.sessionId == room.hostSessionId}
+				});
+		}
+
+		return  { {"roomId", room.roomId}, {"title", room.title}, {"maxMembers", kMaxRoomMembers}, {"members", std::move(members)} };
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -133,6 +163,22 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_RoomList:
+		HandleRoomList(session);
+		break;
+
+	case PacketId::C2S_CreateRoom:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleCreateRoom(session, req);
+		break;
+	}
+
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
 		break;
@@ -141,6 +187,11 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 
 void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 {
+	if (PlayerSession* playerSession = sessions_.Find(session->Id()); playerSession && playerSession->roomId != 0)
+	{
+		rooms_.Remove(playerSession->roomId);
+	}
+
 	sessions_.Remove(session->Id());
 	spdlog::info("[Logic] session {} disconnected", session->Id());
 }
@@ -420,4 +471,56 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 			SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult,
 				{ {"result", AuthResult::Ok}, {"characterId", characterId} });
 		});
+}
+
+void GameServer::HandleRoomList(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || playerSession->state != LoginState::InWorld)
+	{
+		SendJson(*session, PacketId::S2C_RoomListResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	nlohmann::json list = nlohmann::json::array();
+	rooms_.ForEach([&](const Room& room)
+		{
+			std::string hostName;
+			for (const RoomMember& member : room.members)
+			{
+				if (member.sessionId == room.hostSessionId)
+				{
+					hostName = member.name;
+					break;
+				}
+			}
+			list.push_back({ {"roomId", room.roomId}, {"title", room.title}, {"hostName", hostName}, {"memberCount", room.members.size()}, {"maxMembers", kMaxRoomMembers} });
+		});
+
+	SendJson(*session, PacketId::S2C_RoomListResult, { {"result",RoomResult::Ok},{"rooms",std::move(list)} });
+}
+
+void GameServer::HandleCreateRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0)
+	{
+		// 월드, 캐릭터를 아직 안 골랐거나 이미 방에 있음.
+		SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	std::string title;
+	if (!GetString(req, "title", kMaxRoomTitleLen, title))
+	{
+		SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	Room& room = rooms_.Create(std::move(title), MakeMember(*playerSession));
+	playerSession->roomId = room.roomId;
+	
+	spdlog::info("[Logic] session {} character {} created room {}", session->Id(), playerSession->character.characterId, room.roomId);
+	SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::Ok},{"room",RoomToJson(room)}});
 }

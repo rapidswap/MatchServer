@@ -1,7 +1,9 @@
 #pragma once
 #include "net/INetworkHandler.h"
-#include <nlohmann/json.hpp>
 #include "SessionManager.h"
+#include "RoomManager.h"
+
+#include <nlohmann/json.hpp>
 
 class IAccountStore;
 
@@ -19,13 +21,19 @@ public:
 private:
 	void HandleLogin(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleRegister(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+
 	void HandleCharacterList(const std::shared_ptr<ISession>& session);
 	void HandleWorldList(const std::shared_ptr<ISession>& session);
 	void HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
+	void HandleRoomList(const std::shared_ptr<ISession>& session);
+	void HandleCreateRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+
 private:
 	IAccountStore& store_;
 
 	SessionManager sessions_;
+
+	RoomManager rooms_;
 };
