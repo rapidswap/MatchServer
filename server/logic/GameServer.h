@@ -30,6 +30,14 @@ private:
 	void HandleRoomList(const std::shared_ptr<ISession>& session);
 	void HandleCreateRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
+	void HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	void HandleLeaveRoom(const std::shared_ptr<ISession>& session);
+
+	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게는 아무것 보내지 않는다.
+	void LeaveRoom(PlayerSession& playerSession);
+	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
+	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
+
 private:
 	IAccountStore& store_;
 

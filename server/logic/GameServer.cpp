@@ -179,6 +179,24 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_JoinRoom:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleJoinRoom(session, req);
+		break;
+	}
+
+	case PacketId::C2S_LeaveRoom:
+	{
+		HandleLeaveRoom(session);
+		break;
+	}
+
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
 		break;
@@ -189,7 +207,7 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 {
 	if (PlayerSession* playerSession = sessions_.Find(session->Id()); playerSession && playerSession->roomId != 0)
 	{
-		rooms_.Remove(playerSession->roomId);
+		LeaveRoom(*playerSession); // 방장이면 일단 해산, 아니면 남은 사람에게 RoomUpdate.
 	}
 
 	sessions_.Remove(session->Id());
@@ -523,4 +541,117 @@ void GameServer::HandleCreateRoom(const std::shared_ptr<ISession>& session, cons
 	
 	spdlog::info("[Logic] session {} character {} created room {}", session->Id(), playerSession->character.characterId, room.roomId);
 	SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::Ok},{"room",RoomToJson(room)}});
+}
+
+void GameServer::HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0)
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	auto it = req.find("roomId");
+	if (it == req.end() || !it->is_number_unsigned())
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	Room* room = rooms_.Find(it->get<uint64_t>());
+	if (!room)
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomNotFound} });
+		return;
+	}
+	if (room->members.size() >= kMaxRoomMembers)
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomFull} });
+		return;
+	}
+
+	room->members.push_back(MakeMember(*playerSession));
+	playerSession->roomId = room->roomId;
+	spdlog::info("[Logic] session {} character {} joined room {} ({}/{})", session->Id(), playerSession->character.characterId, room->roomId, room->members.size(), kMaxRoomMembers);
+	
+	const nlohmann::json roomJson = RoomToJson(*room);
+	SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::Ok},{"room",roomJson} }); // 본인 먼저
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",roomJson} }, session->Id()); // 들어온 본인은 제외.
+}
+
+void GameServer::HandleLeaveRoom(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || playerSession->roomId == 0)
+	{
+		SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::InvalidRequest} });
+		return;
+	}
+
+	LeaveRoom(*playerSession);
+	SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::Ok} });
+}
+
+void GameServer::LeaveRoom(PlayerSession& playerSession)
+{
+	const uint64_t roomId = playerSession.roomId;
+	playerSession.roomId = 0; // 방이 이미 없어도 세션은 방 밖 상태로.
+	if (roomId == 0)
+	{
+		return;
+	}
+
+	Room* room = rooms_.Find(roomId);
+	if (!room)
+	{
+		return;
+	}
+
+	const uint64_t sessionId = playerSession.session->Id();
+
+	if (room->hostSessionId == sessionId)
+	{
+		// 방장 퇴장 -> 해산 (방장 위임은 M1이후).
+		for (const RoomMember& member : room->members)
+		{
+			if (member.sessionId == sessionId)
+			{
+				continue;
+			}
+
+			if (PlayerSession* otherSession = sessions_.Find(member.sessionId))
+			{
+				otherSession->roomId = 0;
+				SendJson(*otherSession->session, PacketId::S2C_RoomClosed, { {"roomId",roomId} });
+			}
+		}
+		spdlog::info("[Logic] room {} closed (host session {} left)", roomId, sessionId);
+		rooms_.Remove(roomId); // 여기서부터 room은 무효. 아래에서 쓰면 안 된다.
+		return;
+	}
+
+	std::erase_if(room->members, [sessionId](const RoomMember& member)
+		{
+			return member.sessionId == sessionId;
+		});
+	spdlog::info("[Logic] session {} left room {} ({} left)", sessionId, roomId, room->members.size());
+
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
+}
+
+void GameServer::BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId)
+{
+	for (const RoomMember& member : room.members)
+	{
+		if (member.sessionId == exceptSessionId)
+		{
+			continue;
+		}
+
+		if (PlayerSession* otherSession = sessions_.Find(member.sessionId))
+		{
+			SendJson(*otherSession->session, packetId, json);
+		}
+	}
 }

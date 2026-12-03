@@ -3,6 +3,8 @@
 #include "PacketDefs.h"
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -350,6 +352,220 @@ void RunRoom(asio::ip::tcp::socket& socket, int clientNo, const std::string& id,
 	}
 }
 
+// ===== 5-C party: 한 프로세스에서 연결 여러 개 (브로드캐스트가 상대 연결로 오는지 본다) =====
+
+struct Player
+{
+	std::string name; // A~E (로그용)
+	asio::ip::tcp::socket socket;
+};
+
+int g_partyFail = 0;
+
+void Check(bool ok, const std::string& step)
+{
+	if (ok)
+	{
+		spdlog::info("[party] PASS {}", step);
+	}
+	else
+	{
+		spdlog::error("[party] FAIL {}", step);
+		++g_partyFail;
+	}
+}
+
+// ms 안에 패킷이 오면 받고, 안 오면 nullopt (오지 않는 브로드캐스트를 기다리다 영원히 막히지 않게)
+std::optional<std::pair<uint16_t, nlohmann::json>> RecvWithin(Player& p, int ms)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+	while (p.socket.available() < kHeaderSize)
+	{
+		if (std::chrono::steady_clock::now() >= deadline)
+		{
+			return std::nullopt;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	auto [id, body] = RecvPacket(p.socket);
+	nlohmann::json j = nlohmann::json::parse(body.begin(), body.end(), nullptr, false);
+	spdlog::info("[party] {} recv id={} body={}", p.name, id, j.is_discarded() ? "<invalid>" : j.dump());
+	return std::make_pair(id, std::move(j));
+}
+
+// 요청 하나 보내고 respId 응답을 받는다. 다른 패킷이 먼저 오거나 안 오면 discarded
+nlohmann::json Request(Player& p, PacketId id, const nlohmann::json& req, PacketId respId)
+{
+	auto packet = MakePacket(id, req.dump());
+	asio::write(p.socket, asio::buffer(packet));
+	spdlog::info("[party] {} sent id={} body={}", p.name, static_cast<uint16_t>(id), req.dump());
+
+	auto resp = RecvWithin(p, 2000);
+	if (!resp || resp->first != static_cast<uint16_t>(respId))
+	{
+		spdlog::error("[party] {} expected id={} but got {}", p.name, static_cast<uint16_t>(respId),
+			resp ? std::to_string(resp->first) : std::string("nothing"));
+		return nlohmann::json(nlohmann::json::value_t::discarded);
+	}
+	return resp->second;
+}
+
+int MemberCount(const nlohmann::json& j)
+{
+	if (j.is_discarded() || !j.contains("room") || !j["room"].contains("members") || !j["room"]["members"].is_array())
+	{
+		return -1;
+	}
+	return static_cast<int>(j["room"]["members"].size());
+}
+
+// 서버가 먼저 보내는 패킷(RoomUpdate/RoomClosed)을 기다린다. members >= 0이면 인원도 확인
+void ExpectPush(Player& p, PacketId id, int members, const std::string& step)
+{
+	auto pkt = RecvWithin(p, 2000);
+	bool ok = pkt && pkt->first == static_cast<uint16_t>(id);
+	if (ok && members >= 0)
+	{
+		ok = MemberCount(pkt->second) == members;
+	}
+	Check(ok, p.name + " " + step);
+}
+
+// 아무 패킷도 오지 않아야 한다
+void ExpectNothing(Player& p, const std::string& step)
+{
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	Check(p.socket.available() == 0, p.name + " " + step);
+}
+
+void ExpectResult(Player& p, const nlohmann::json& resp, int expected, const std::string& step)
+{
+	const int got = ResultOf(resp);
+	Check(got == expected, p.name + " " + step + " (expected " + std::to_string(expected) + ", got " + std::to_string(got) + ")");
+}
+
+// 가입(이미 있으면 IdTaken이어도 계속) → 로그인 → 월드 1 → 첫 캐릭터 선택
+bool SetupPlayer(Player& p, const std::string& id, const std::string& pw)
+{
+	Request(p, PacketId::C2S_Register, { {"id", id}, {"password", pw} }, PacketId::S2C_RegisterResult);
+	if (!IsOk(Request(p, PacketId::C2S_Login, { {"id", id}, {"password", pw} }, PacketId::S2C_LoginResult)))
+	{
+		return false;
+	}
+	if (!IsOk(Request(p, PacketId::C2S_SelectWorld, { {"worldId", 1} }, PacketId::S2C_SelectWorldResult)))
+	{
+		return false;
+	}
+
+	nlohmann::json list = Request(p, PacketId::C2S_CharacterList, nlohmann::json::object(), PacketId::S2C_CharacterListResult);
+	if (!IsOk(list) || !list.contains("characters") || list["characters"].empty())
+	{
+		return false;
+	}
+	const uint64_t characterId = list["characters"][0].value("characterId", uint64_t{ 0 });
+	return IsOk(Request(p, PacketId::C2S_SelectCharacter, { {"characterId", characterId} }, PacketId::S2C_SelectCharacterResult));
+}
+
+void RunParty(const std::string& idPrefix, const std::string& pw)
+{
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+
+	// Player 주소가 바뀌지 않게 unique_ptr로 들고 있는다 (참조 A~E를 계속 쓴다)
+	std::vector<std::unique_ptr<Player>> players;
+	for (const char* name : { "A", "B", "C", "D", "E" })
+	{
+		auto p = std::make_unique<Player>(Player{ name, asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		if (!SetupPlayer(*p, idPrefix + name, pw))
+		{
+			spdlog::error("[party] setup {} failed, stop", name);
+			return;
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+	Player& B = *players[1];
+	Player& C = *players[2];
+	Player& D = *players[3];
+	Player& E = *players[4];
+
+	using enum PacketId;
+
+	// 1) A 생성, B·C·D 입장 → 들어온 본인은 Result, 기존 멤버는 RoomUpdate
+	nlohmann::json created = Request(A, C2S_CreateRoom, { {"title", "카멘 파티"} }, S2C_CreateRoomResult);
+	ExpectResult(A, created, 0, "create room");
+	if (!IsOk(created))
+	{
+		return;
+	}
+	const uint64_t roomId = created["room"].value("roomId", uint64_t{ 0 });
+
+	nlohmann::json joined = Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	Check(IsOk(joined) && MemberCount(joined) == 2, "B join -> result with 2 members");
+	ExpectPush(A, S2C_RoomUpdate, 2, "gets RoomUpdate (2)");
+	ExpectNothing(B, "gets no RoomUpdate for own join");
+
+	joined = Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	Check(IsOk(joined) && MemberCount(joined) == 3, "C join -> result with 3 members");
+	ExpectPush(A, S2C_RoomUpdate, 3, "gets RoomUpdate (3)");
+	ExpectPush(B, S2C_RoomUpdate, 3, "gets RoomUpdate (3)");
+
+	joined = Request(D, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	Check(IsOk(joined) && MemberCount(joined) == 4, "D join -> result with 4 members");
+	ExpectPush(A, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
+	ExpectPush(B, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
+	ExpectPush(C, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
+
+	// 2) 꽉 참 / 없는 방 / 잘못된 타입. 실패는 다른 멤버에게 아무것도 안 간다
+	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 11, "join full room -> RoomFull");
+	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", 999999} }, S2C_JoinRoomResult), 10, "join missing room -> RoomNotFound");
+	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", std::to_string(roomId)} }, S2C_JoinRoomResult), 1, "join roomId as string");
+	ExpectNothing(A, "gets nothing from failed joins");
+
+	// 3) 방 안에서는 생성·입장·캐릭터 변경 불가
+	ExpectResult(B, Request(B, C2S_CreateRoom, { {"title", "다른 방"} }, S2C_CreateRoomResult), 1, "create while in room");
+	ExpectResult(B, Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 1, "join while in room");
+	ExpectResult(B, Request(B, C2S_SelectCharacter, { {"characterId", 1} }, S2C_SelectCharacterResult), 1, "select character while in room");
+
+	// 4) D 퇴장 → 남은 A·B·C가 RoomUpdate(3). D는 다시 방을 만들고 나갈 수 있다 (roomId가 0으로 돌아왔는지)
+	ExpectResult(D, Request(D, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "leave");
+	ExpectPush(A, S2C_RoomUpdate, 3, "gets RoomUpdate after D left (3)");
+	ExpectPush(B, S2C_RoomUpdate, 3, "gets RoomUpdate after D left (3)");
+	ExpectPush(C, S2C_RoomUpdate, 3, "gets RoomUpdate after D left (3)");
+	ExpectResult(D, Request(D, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 1, "leave again (not in room)");
+	ExpectResult(D, Request(D, C2S_CreateRoom, { {"title", "혼자 방"} }, S2C_CreateRoomResult), 0, "create after leaving");
+	ExpectResult(D, Request(D, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "host leaves empty room");
+
+	// 5) C 연결 끊김 → A·B가 RoomUpdate(2)
+	C.socket.close();
+	ExpectPush(A, S2C_RoomUpdate, 2, "gets RoomUpdate after C disconnected (2)");
+	ExpectPush(B, S2C_RoomUpdate, 2, "gets RoomUpdate after C disconnected (2)");
+
+	// 6) 방장 A 퇴장 → B가 RoomClosed. B는 바로 새 방을 만들 수 있고 E가 들어온다
+	ExpectResult(A, Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "host leaves");
+	ExpectPush(B, S2C_RoomClosed, -1, "gets RoomClosed");
+	nlohmann::json bRoom = Request(B, C2S_CreateRoom, { {"title", "B의 방"} }, S2C_CreateRoomResult);
+	ExpectResult(B, bRoom, 0, "create after room closed");
+	const uint64_t bRoomId = IsOk(bRoom) ? bRoom["room"].value("roomId", uint64_t{ 0 }) : 0;
+	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", bRoomId} }, S2C_JoinRoomResult), 0, "join B's room");
+	ExpectPush(B, S2C_RoomUpdate, 2, "gets RoomUpdate (2)");
+
+	// 7) 목록에는 B의 방 하나만 남아야 한다 (A·D 방은 해산됨)
+	nlohmann::json list = Request(A, C2S_RoomList, nlohmann::json::object(), S2C_RoomListResult);
+	Check(IsOk(list) && list["rooms"].size() == 1 && list["rooms"][0].value("roomId", uint64_t{ 0 }) == bRoomId,
+		"A room list has only B's room");
+
+	// 8) 방장 B 연결 끊김 → E가 RoomClosed
+	B.socket.close();
+	ExpectPush(E, S2C_RoomClosed, -1, "gets RoomClosed after host disconnected");
+	ExpectResult(E, Request(E, C2S_RoomList, nlohmann::json::object(), S2C_RoomListResult), 0, "room list after all closed");
+
+	spdlog::info("[party] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -362,6 +578,7 @@ int main(int argc, char* argv[])
 	//         world    <id> <password>   (로그인 → 월드 목록·선택 검사 → 11초 대기 → 타임아웃 안 걸리는지)
 	//         selectchar <id> <password> (5-A: 캐릭터 선택 거절·성공·변경 검사)
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
+	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -445,9 +662,20 @@ int main(int argc, char* argv[])
 			}
 			RunRoom(socket, clientNo, argv[3], argv[4]);
 		}
+		else if (mode == "party")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> party <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // party는 자기 연결 5개를 따로 만든다
+			RunParty(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party)", mode);
 			return 1;
 		}
 

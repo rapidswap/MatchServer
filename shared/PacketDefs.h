@@ -47,7 +47,13 @@ enum class PacketId : uint16_t
 	C2S_CreateRoom				= 42, // {"title":"..."} (1~64바이트).
 	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","maxMembers":4,
 	                                  // "members":[{"characterId":21,"name":"...","classId":1,"level":1,"worldId":1,"isHost":true}]}}
-
+	
+	C2S_JoinRoom				= 44, // {"roomId":1}
+	S2C_JoinRoomResult			= 45, // {"result":0, "room":{...}}  (실패: 1 상태·필드, 10 없는 방, 11 꽉 참)
+	C2S_LeaveRoom				= 46,
+	S2C_LeaveRoomResult			= 47, // {"result":0}  (방에 없으면 1)
+	S2C_RoomUpdate				= 48, // {"room":{...}}  인원이 바뀌면 "남아 있는 다른 멤버"에게. 요청한 본인은 Result로 받는다
+	S2C_RoomClosed				= 49, // {"roomId":1}  방장이 나가서 해산됨 → 남은 멤버에게. 받은 클라는 방 밖 상태로
 
 	// 100 ~ 199: 데디 -> 서버 
 	D2S_Register				= 100,
