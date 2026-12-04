@@ -55,13 +55,14 @@ enum class PacketId : uint16_t
 	S2C_RoomUpdate				= 48, // {"room":{...}}  인원이 바뀌면 "남아 있는 다른 멤버"에게. 요청한 본인은 Result로 받는다
 	S2C_RoomClosed				= 49, // {"roomId":1}  방장이 나가서 해산됨 → 남은 멤버에게. 받은 클라는 방 밖 상태로
 
-	// 100 ~ 199: 데디 -> 서버 
-	D2S_Register				= 100,
-	D2S_Status					= 101,
+	// 100 ~ 199: 데디 -> 서버.
+	D2S_Register				= 100, // {"instanceId":"guid","ip":"...","port":7777,"build":"...","key":"..."}
+	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
+	D2S_Status					= 101, // {"state":0,"players":0}  2초마다 (하트비트 겸용). 6초 동안 없으면 끊는다.
 	D2S_Result					= 102,
 
-	// 200 ~ 299: 서버 -> 데디
-	S2D_RegisterAck				= 200,
+	// 200 ~ 299: 서버 -> 데디.
+	S2D_RegisterAck				= 200, // {"serverId":1}
 	S2D_Allocate				= 201,
 };
 
@@ -77,9 +78,18 @@ enum class AuthResult : uint8_t
 
 enum class RoomResult : uint8_t
 {
-	Ok = 0,
-	InvalidRequest = 1, // 월드·캐릭터 안 고름, 이미 방에 있음, 제목 길이
-	ServerError = 5,
-	RoomNotFound = 10, // 5-C
-	RoomFull = 11, // 5-C
+	Ok						= 0,
+	InvalidRequest			= 1, // 월드·캐릭터 안 고름, 이미 방에 있음, 제목 길이
+	ServerError				= 5,
+	RoomNotFound			= 10, // 5-C
+	RoomFull				= 11, // 5-C
+};
+
+// 데디 상태. 언리얼 데디 쪽과 번호를 맞춘다.(D2S_Status의 "state").
+enum class DediState : uint8_t
+{
+	Idle					= 0, // 비어있음, 할당 가능.
+	Reserved				= 1, // 서버가 할당을 보냄, 데디 Ack 대기 (서버만 쓰는 상태).
+	WaitingForPlayers		= 2, // Ack함, 플레이어 도착 대기 (도착 게이트).
+	InGame					= 3, // 레이드 진행 중.
 };

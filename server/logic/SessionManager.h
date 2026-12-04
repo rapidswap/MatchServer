@@ -12,10 +12,11 @@ class ISession;
 
 enum class LoginState :uint8_t
 {
-	Connected, // 접속만 함. Register/Login만 허용
-	LoggingIn, // 로그인 요청을 저장소에 보냄, 결과 대기 중
-	LoggedIn,  // 로그인 완료, 게임 패킷 허용
-	InWorld,   // 월드 선택 완료 (이후 방 패킷은 여기서만)
+	Connected,	// 접속만 함. Register/Login만 허용
+	LoggingIn,	// 로그인 요청을 저장소에 보냄, 결과 대기 중
+	LoggedIn,	// 로그인 완료, 게임 패킷 허용
+	InWorld,	// 월드 선택 완료 (이후 방 패킷은 여기서만)
+	Dedi,		// 데디 서버로 등록함. D2S_ 패킷만 허용, 로그인 타임아웃 제외.
 };
 
 // 로그인이 끝난 상태인가 (LoggedIn 이후 단계 전부) 상태가 늘어나도 여기만 고친다.

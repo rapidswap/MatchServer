@@ -32,3 +32,31 @@ std::optional<DbConfig> LoadDbConfig(const std::string& path)
 		return std::nullopt;
 	}
 }
+
+std::optional<std::string> LoadDediKey(const std::string& path)
+{
+	std::ifstream file(path);
+	if (!file)
+	{
+		spdlog::error("[DediConfig] cannot open {}", path);
+		return std::nullopt;
+	}
+
+	try
+	{
+		const nlohmann::json dediJson = nlohmann::json::parse(file);
+		std::string key = dediJson.at("dedi").at("key").get<std::string>();
+		if (key.empty())
+		{
+			spdlog::warn("[DediConfig] dedi.key is empty, dedi register disabled");
+			return std::nullopt;
+		}
+		spdlog::info("[DediConfig] dedi key loaded ({} chars)", key.size()); // 값은 찍지 않는다
+		return key;
+	}
+	catch (const std::exception& e)
+	{
+		spdlog::warn("[DediConfig] no dedi.key in {}: {} (dedi register disabled)", path, e.what());
+		return std::nullopt;
+	}
+}

@@ -25,6 +25,7 @@ add_executable(server
 	server/db/PasswordHasher.cpp
 	server/db/MySqlAccountStore.cpp
 	server/logic/RoomManager.cpp
+	server/logic/DediManager.cpp
 )
 
 target_link_libraries(server PRIVATE asio::asio spdlog::spdlog nlohmann_json::nlohmann_json

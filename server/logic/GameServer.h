@@ -2,7 +2,10 @@
 #include "net/INetworkHandler.h"
 #include "SessionManager.h"
 #include "RoomManager.h"
+#include "DediManager.h"
 
+#include <optional>
+#include <string>
 #include <nlohmann/json.hpp>
 
 class IAccountStore;
@@ -10,7 +13,7 @@ class IAccountStore;
 class GameServer :public INetworkHandler
 {
 public:
-	explicit GameServer(IAccountStore& store) :store_(store) {}
+	explicit GameServer(IAccountStore& store, std::optional<std::string> dediKey) :store_(store),dediKey_(std::move(dediKey)) {}
 
 	void OnConnected(std::shared_ptr<ISession> session) override;
 	void OnPacket(std::shared_ptr<ISession> session, PacketId id, std::vector<uint8_t> body) override;
@@ -40,6 +43,10 @@ private:
 
 private:
 	IAccountStore& store_;
+
+	std::optional<std::string> dediKey_; // nullopt면 데디 등록 전부 거절.
+
+	DediManager dedis_;
 
 	SessionManager sessions_;
 

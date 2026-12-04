@@ -164,7 +164,7 @@ CREATE TABLE accounts (
 
 | 번호 | 이름 | 본문 | 비고 |
 |---|---|---|---|
-| 100 | `D2S_Register` | `{"ip","port","build"}` | 시작·재접속마다 |
+| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key"}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음 |
 | 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
 | 101 | `D2S_Status` | `{"state","players"}` | 2초마다, 하트비트 겸용 |
 | 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |

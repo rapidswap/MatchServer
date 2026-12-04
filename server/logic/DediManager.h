@@ -1,0 +1,45 @@
+#pragma once
+
+#include "PacketDefs.h"
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+
+// 등록한 데디 한 대. 키는 sessionId (패킷, 끊김이 sessionId와 함께 오기 때문).
+struct DediInfo
+{
+	uint64_t sessionId = 0;
+	uint64_t serverId = 0;									// 서버가 발급하는 번호.
+	std::string instanceId;									// 데디가 스스로 만든 고유 번호. 3차 재접속에서 같은 데디를 알아보는 데 쓴다.
+	std::string ip;											// 클라가 접속할 주소 (데디가 설정으로 받은 값).
+	uint16_t port = 0;										// 클라가 접속할 게임 포트(TCP 접속 포트와 다르게).
+	std::string build;
+	DediState state = DediState::Idle;
+	uint32_t players = 0;
+	std::chrono::steady_clock::time_point lastStatusAt;		// 마지막 하트비트. OnTick이 이걸 읽는다.
+};
+
+class DediManager
+{
+public:
+	// serverId를 발급해서 넣는다.
+	DediInfo& Add(DediInfo info);
+	DediInfo* Find(uint64_t sessionId);
+	void Remove(uint64_t sessionId);
+
+	// 원소를 보거나 고치는 것까지만 (추가/삭제 금지)
+	template<typename F>
+	void ForEach(F&& fn)
+	{
+		for (auto& [id, dedi] : dedis_)
+		{
+			fn(dedi);
+		}
+	}
+
+private:
+	std::unordered_map<uint64_t, DediInfo> dedis_;
+	uint64_t nextServerId_ = 1;
+};
