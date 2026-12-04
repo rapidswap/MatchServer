@@ -34,6 +34,7 @@ struct PlayerSession
 	uint64_t roomId = 0;									// 0이면 방없음.
 	CharacterInfo character;									// characterId == 0 이면 아직 안 고름.
 	std::chrono::steady_clock::time_point connectedAt;		// 로그인 타임아웃 기준 (Add에서 기록)
+	bool disconnecting = false;								// Disconnect 호출 후 OnDisconnected 전까지 후속 패킷 차단.
 };
 
 class SessionManager

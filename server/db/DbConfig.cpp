@@ -42,21 +42,34 @@ std::optional<std::string> LoadDediKey(const std::string& path)
 		return std::nullopt;
 	}
 
-	try
+	// parse_error의 what()에는 파일 일부(비밀 키·비밀번호 포함 가능)가 실리므로 예외 대신 false 파싱.
+	const nlohmann::json dediJson = nlohmann::json::parse(file, nullptr, false);
+	if (dediJson.is_discarded() || !dediJson.is_object())
 	{
-		const nlohmann::json dediJson = nlohmann::json::parse(file);
-		std::string key = dediJson.at("dedi").at("key").get<std::string>();
-		if (key.empty())
-		{
-			spdlog::warn("[DediConfig] dedi.key is empty, dedi register disabled");
-			return std::nullopt;
-		}
-		spdlog::info("[DediConfig] dedi key loaded ({} chars)", key.size()); // 값은 찍지 않는다
-		return key;
-	}
-	catch (const std::exception& e)
-	{
-		spdlog::warn("[DediConfig] no dedi.key in {}: {} (dedi register disabled)", path, e.what());
+		spdlog::warn("[DediConfig] invalid json in {} (dedi register disabled)", path);
 		return std::nullopt;
 	}
+
+	auto dediIt = dediJson.find("dedi");
+	if (dediIt == dediJson.end() || !dediIt->is_object())
+	{
+		spdlog::warn("[DediConfig] no dedi.key in {} (dedi register disabled)", path);
+		return std::nullopt;
+	}
+
+	auto keyIt = dediIt->find("key");
+	if (keyIt == dediIt->end() || !keyIt->is_string())
+	{
+		spdlog::warn("[DediConfig] no dedi.key in {} (dedi register disabled)", path);
+		return std::nullopt;
+	}
+
+	std::string key = keyIt->get<std::string>();
+	if (key.empty())
+	{
+		spdlog::warn("[DediConfig] dedi.key is empty, dedi register disabled");
+		return std::nullopt;
+	}
+	spdlog::info("[DediConfig] dedi key loaded ({} chars)", key.size()); // 값은 찍지 않는다
+	return key;
 }

@@ -4,6 +4,7 @@
 #include "logic/World.h"
 
 #include <algorithm>
+#include <sodium.h>
 
 namespace
 {
@@ -99,6 +100,27 @@ namespace
 		out = it->get<uint64_t>();
 		return out <= max;
 	}
+
+	// 종료 예약. 실제 맵 정리는 OnDisconnected에서만 하되, 그 사이 큐에 남은 패킷은 OnPacket에서 무시한다.
+	void DisconnectSession(PlayerSession& playerSession)
+	{
+		if (playerSession.disconnecting)
+		{
+			return;
+		}
+		playerSession.disconnecting = true;
+		playerSession.session->Disconnect();
+	}
+
+	// 비밀 키 상수 시간 비교 (앞 바이트부터 조기 종료되는 타이밍 누출 방지).
+	bool ConstantTimeEquals(const std::string& a, const std::string& b)
+	{
+		if (a.size() != b.size())
+		{
+			return false;
+		}
+		return sodium_memcmp(a.data(), b.data(), a.size()) == 0;
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -110,9 +132,9 @@ void GameServer::OnConnected(std::shared_ptr<ISession> session)
 void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::vector<uint8_t> body)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
-	if (!playerSession)
+	if (!playerSession || playerSession->disconnecting)
 	{
-		return; // 이미 해제 처리된 연결.
+		return; // 이미 해제 처리(또는 종료 예약)된 연결.
 	}
 
 	// 데디는 플레이어 검사(로그인 여부)와 상관없는 다른 종류의 연결. 먼저 가른다.
@@ -126,7 +148,7 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 	if (!IsLoggedIn(playerSession->state) && !isAuthPacket)
 	{
 		spdlog::warn("[Logic] session {} packet id={} before a login, disconnect", session->Id(),static_cast<uint16_t>(id));
-		session->Disconnect();
+		DisconnectSession(*playerSession);
 		return;
 	}
 
@@ -254,19 +276,22 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 	constexpr auto kLoginTimeout = std::chrono::seconds(10);
 	constexpr auto kDediTimeout = std::chrono::seconds(6); // Status 2초 x 3번 놓침.
 
-	std::vector <std::shared_ptr<ISession>> expired;
+	std::vector<uint64_t> expired;
 	sessions_.ForEach([&](PlayerSession& playerSession)
 		{
-			if (!IsLoggedIn(playerSession.state) && playerSession.state != LoginState::Dedi && now - playerSession.connectedAt >= kLoginTimeout)
+			if (!playerSession.disconnecting && !IsLoggedIn(playerSession.state) && playerSession.state != LoginState::Dedi && now - playerSession.connectedAt >= kLoginTimeout)
 			{
-				expired.push_back(playerSession.session);
+				expired.push_back(playerSession.session->Id());
 			}
 		});
 
-	for (auto& s : expired)
+	for (uint64_t sessionId : expired)
 	{
-		spdlog::info("[Logic] session {} login timeout, disconnect", s->Id());
-		s->Disconnect();
+		if (PlayerSession* playerSession = sessions_.Find(sessionId); playerSession && !playerSession->disconnecting)
+		{
+			spdlog::info("[Logic] session {} login timeout, disconnect", sessionId);
+			DisconnectSession(*playerSession);
+		}
 	}
 
 	// 데디 하트비트. 여기서는 끊기만 한다. (정리는 OnDisconnected)
@@ -280,10 +305,10 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 		});
 	for (uint64_t sessionId : deadDedis)
 	{
-		if (PlayerSession* playerSession = sessions_.Find(sessionId))
+		if (PlayerSession* playerSession = sessions_.Find(sessionId); playerSession && !playerSession->disconnecting)
 		{
 			spdlog::warn("[Dedi] session {} heartbeat timeout, disconnect", sessionId);
-			playerSession->session->Disconnect();
+			DisconnectSession(*playerSession);
 		}
 	}
 }
@@ -656,13 +681,14 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	{
 		spdlog::warn("[Dedi] session {} packet id={} not allowed in state {}, disconnect",
 			session->Id(), static_cast<uint16_t>(packetId), static_cast<int>(playerSession.state));
-		session->Disconnect();
+		DisconnectSession(playerSession);
 		return;
 	}
 
 	nlohmann::json req;
 	if (!ParseObject(*session, packetId, body, req))
 	{
+		playerSession.disconnecting = true;
 		return;
 	}
 
@@ -672,7 +698,7 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	}
 	else
 	{
-		HandleDediStatus(session, req);
+		HandleDediStatus(session, playerSession, req);
 	}
 }
 
@@ -680,10 +706,10 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 {
 	// 1. 키 먼저. 틀리면 이유를 알려 주지 않고 끊는다. (키 값은 절대 로그에 안남긴다.)
 	std::string key;
-	if (!dediKey_ || !GetString(req, "key", 128, key) || key != *dediKey_)
+	if (!dediKey_ || dediKey_->empty() || !GetString(req, "key", 128, key) || !ConstantTimeEquals(key, *dediKey_))
 	{
 		spdlog::warn("[Dedi] session {} register rejected (key), disconnect", session->Id());
-		session->Disconnect();
+		DisconnectSession(playerSession);
 		return;
 	}
 
@@ -698,7 +724,7 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 		|| !GetUInt(req, "port", 65535, port) || port == 0)
 	{
 		spdlog::warn("[Dedi] session {} register bad fields, disconnect", session->Id());
-		session->Disconnect();
+		DisconnectSession(playerSession);
 		return;
 	}
 	
@@ -713,14 +739,14 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 	SendJson(*session, PacketId::S2D_RegisterAck, { {"serverId",added.serverId} });
 }
 
-void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
 {
 	DediInfo* dedi = dedis_.Find(session->Id());
 	if (!dedi)
 	{
 		// 상태는 Dedi인데 기록이 없다 == 코드 버그. 그래도 서버는 죽지 않게 끊는다.
 		spdlog::error("[Dedi] session {} is Dedi but not in DediManager, disconnect", session->Id());
-		session->Disconnect();
+		DisconnectSession(playerSession);
 		return;
 	}
 
@@ -731,7 +757,7 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, cons
 	if (!GetUInt(req, "state", static_cast<uint64_t>(DediState::InGame), state) || state == static_cast<uint64_t>(DediState::Reserved) || !GetUInt(req,"players",64,players))
 	{
 		spdlog::warn("[Dedi] serverId={} bad status, disconnect",dedi->serverId);
-		session->Disconnect();
+		DisconnectSession(playerSession);
 		return;
 	}
 

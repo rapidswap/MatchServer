@@ -586,10 +586,14 @@ std::optional<std::string> LoadDediKeyForTest(const char* path)
 	return j["dedi"]["key"].get<std::string>();
 }
 
-// ms 안에 서버가 연결을 끊으면 true. 그 사이 온 패킷은 버린다.
+// ms 안에 서버가 연결을 끊으면 true. 그 사이 온 바이트가 있었으면 receivedData에 기록한다.
 // available()은 끊김과 "아직 안 옴"을 구분 못 하므로 실제로 읽어서 eof를 본다.
-bool ClosedWithin(Player& p, int ms)
+bool ClosedWithin(Player& p, int ms, bool* receivedData = nullptr)
 {
+	if (receivedData)
+	{
+		*receivedData = false;
+	}
 	p.socket.non_blocking(true);
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
 	uint8_t buf[256];
@@ -597,8 +601,12 @@ bool ClosedWithin(Player& p, int ms)
 	while (std::chrono::steady_clock::now() < deadline)
 	{
 		asio::error_code ec;
-		p.socket.read_some(asio::buffer(buf), ec);
-		if (ec == asio::error::would_block)
+		const std::size_t n = p.socket.read_some(asio::buffer(buf), ec);
+		if (n > 0 && receivedData)
+		{
+			*receivedData = true;
+		}
+		if (ec == asio::error::would_block || ec == asio::error::try_again)
 		{
 			std::this_thread::sleep_for(std::chrono::milliseconds(20));
 			continue;
@@ -674,26 +682,35 @@ void RunDedi()
 	// 4) 틀린 키 → 응답 없이 끊김
 	Player wrongKey = ConnectDedi(io, "wrongKey");
 	SendOnly(wrongKey, PacketId::D2S_Register, MakeDediRegister(*key + "x"));
-	Check(ClosedWithin(wrongKey, 1000), "4 wrong key -> disconnected");
+	bool gotData = false;
+	Check(ClosedWithin(wrongKey, 1000, &gotData) && !gotData, "4 wrong key -> disconnected without response");
 
-	// 5) 등록 없이 Status → 끊김
+	// 5) 등록 없이 Status → 응답 없이 끊김
 	Player noReg = ConnectDedi(io, "noReg");
 	SendOnly(noReg, PacketId::D2S_Status, { {"state", 0}, {"players", 0} });
-	Check(ClosedWithin(noReg, 1000), "5 status without register -> disconnected");
+	Check(ClosedWithin(noReg, 1000, &gotData) && !gotData, "5 status without register -> disconnected");
 
 	// 6) 등록한 데디가 플레이어 패킷(C2S_Login) → 끊김
 	Player asPlayer = ConnectDedi(io, "asPlayer");
 	SendOnly(asPlayer, PacketId::D2S_Register, MakeDediRegister(*key));
-	RecvWithin(asPlayer, 2000); // Ack
-	SendOnly(asPlayer, PacketId::C2S_Login, { {"id", "x"}, {"password", "x"} });
-	Check(ClosedWithin(asPlayer, 1000), "6 dedi sends C2S_Login -> disconnected");
+	auto ack6 = RecvWithin(asPlayer, 2000);
+	const bool reg6 = ack6 && ack6->first == static_cast<uint16_t>(PacketId::S2D_RegisterAck);
+	if (reg6)
+	{
+		SendOnly(asPlayer, PacketId::C2S_Login, { {"id", "x"}, {"password", "x"} });
+	}
+	Check(reg6 && ClosedWithin(asPlayer, 1000, &gotData) && !gotData, "6 dedi sends C2S_Login -> disconnected");
 
 	// 7) 같은 연결에서 두 번 등록 → 끊김
 	Player twice = ConnectDedi(io, "twice");
 	SendOnly(twice, PacketId::D2S_Register, MakeDediRegister(*key));
-	RecvWithin(twice, 2000); // Ack
-	SendOnly(twice, PacketId::D2S_Register, MakeDediRegister(*key));
-	Check(ClosedWithin(twice, 1000), "7 register twice -> disconnected");
+	auto ack7 = RecvWithin(twice, 2000);
+	const bool reg7 = ack7 && ack7->first == static_cast<uint16_t>(PacketId::S2D_RegisterAck);
+	if (reg7)
+	{
+		SendOnly(twice, PacketId::D2S_Register, MakeDediRegister(*key));
+	}
+	Check(reg7 && ClosedWithin(twice, 1000, &gotData) && !gotData, "7 register twice -> disconnected");
 
 	spdlog::info("[dedi] done: {} failed", g_partyFail);
 }
