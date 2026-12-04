@@ -65,17 +65,140 @@ CREATE TABLE accounts (
 - 테스트 모드: 데디 서버를 `-NoAuth`로 실행하면 TCP 연결/티켓 검사를 생략 (클라 팀원이 서버 없이 작업)
 - 티켓에는 만료 시간(약 30초)을 둔다
 
+### 4-1. 레이드 시작 설계 (6단계, 2026-12-04 확정)
+
+방장이 시작 → 서버가 데디 할당 → 데디 수락 → 클라 이동 → 데디 PreLogin 티켓 검사 → 전원 도착 시 레이드 시작.
+각 결정 아래 `→`는 그렇게 정한 이유다.
+
+#### 결정
+
+- 데디 준비: 최종은 요청 때 프로세스 실행(A2). 1차는 데디 1개를 손으로 켜 두고 같은 등록 프로토콜로 붙인다
+  → A2 = "등록·할당 프로토콜 + 프로세스 실행기"다. 프로토콜은 A1과 같으니 먼저 만들고, 실행기(포트 배정·부팅 대기·종료 정리·서버 빌드 필요)는 4차로 미룬다
+- 티켓: 데디에게 먼저 전달(B1), 데디의 `D2S_AllocateAck`를 받은 뒤에 클라에게 보낸다(C2)
+  → PreLogin은 동기 함수라 서버 왕복을 기다릴 수 없다. Ack를 기다리면 "클라가 데디보다 먼저 도착해서 거절"이 생기지 않는다
+- 티켓은 `ticket → characterId`로 묶는다. 클라는 `?Ticket=..&Cid=..`로 접속하고, PreLogin은 존재·일치·만료를 보고 통과하면 즉시 삭제한다
+  → 남의 티켓은 Cid가 안 맞아 막히고, 같은 티켓 재사용은 이미 지워져 막힌다. 거절은 PreLogin 에러 문자열로 끝 (월드 입장 전이라 따로 끊을 대상이 없고, 클라는 NetworkFailure로 메시지를 받는다)
+  → 나중 주의: 재접속·관전은 1회용 티켓과 충돌한다 → 서버가 새 티켓을 재발급하는 흐름이 따로 필요
+- 시작 조건: 방장만, 인원 ≥ `minMembersToStart`(설정값, 기본 4, 개발 1), 전원 준비 확인(2차)
+  → 레이드는 4인 콘텐츠지만 4인 고정이면 클라 2개로 테스트할 수 없다
+- 준비 확인: 방장이 시작을 누르면 전원에게 수락 창, 제한 시간 안에 안 누른 사람 이름을 표시 (로스트아크 방식)
+  → 상시 토글보다 "지금 시작한다"는 순간이 분명하고, 누가 막고 있는지 바로 보인다
+- 전원 도착 게이트: 데디는 티켓 목록 인원이 모두 PostLogin해야 레이드(보스·타이머)를 시작한다. 60초 안에 다 안 오면 Aborted
+  → 나머지끼리 시작하지 않는다는 규칙을 서버 권한으로 강제한다. 게이트는 공용 `AEKGameModeBase`에 두고 RaidGameMode(세진)와 협의
+- 방은 레이드 중에도 유지한다. 방 JSON에 `state`(Waiting, ReadyCheck, Starting, InGame)
+  → 레이드 후 같은 파티로 파티창에 돌아와야 한다. 세션에 별도 상태를 두지 않고 `roomId` → 방 `state`로 판단 (같은 정보를 두 곳에 두면 어긋난다)
+- 시작 처리 중(ReadyCheck/Starting) 퇴장은 막지 않고 시작을 취소한다: `S2D_Cancel` → 데디 Idle, 티켓 폐기, 방 Waiting, `S2C_StartCancelled{MemberLeft}`
+  → 끊김은 거절할 수 없고, 의도적 퇴장을 서버가 막으면 UI와 상태가 어긋난다. 대신 UI가 그동안 퇴장 버튼을 비활성화
+- Starting/InGame 방에 입장 요청은 거절 (`RoomResult::RoomInGame = 12`)
+  → 할당된 티켓 수와 방 인원이 어긋나면 안 된다
+- 방장이 나가면 해산이 아니라 방장 위임 (다음 멤버에게). 해산은 마지막 사람이 나갈 때만 (3차, 기존 5-C 규칙 변경)
+  → "방 유지"와 충돌한다. 레이드 중 방장이 튕겼다고 파티 전체가 흩어지면 안 된다
+- 레이드 중 한 명이 튕기면(데디가 감지 → `D2S_PlayerLeft`) 지금은 레이드 종료 → 전원 파티창으로 (`S2C_RaidEnded`)
+  → 최종 목표(남은 사람 진행, 복귀 시 관전, 재시도 전 대기)는 재접속 티켓이 필요해서 나중에
+- 복귀 위치: L_Town + 파티창. 마을 데디가 없으면 L_Login부터
+  → 레이드 후 자연스러운 위치는 마을이다. 마을 데디는 M1 이후라 그 전에는 갈 곳이 없으면 로그인으로
+- 빈 데디가 없을 때: `StartRaidResult = NoServerAvailable`, 방은 Waiting 그대로, UI "서버 혼잡". 실행기 이후의 "최대 수 도달"·"실행 실패"도 같은 코드 (로그만 구분)
+  → 클라 입장에서는 셋 다 "지금 못 들어감"이라 처리가 같다. 대기열은 M3 이후 Could
+- 데디가 죽음(TCP 끊김·하트비트 6초): 서버가 감지 → 방에 `ServerFailed`(취소 또는 RaidEnded), 방 Waiting. 클라는 언리얼 TravelFailure/NetworkFailure로 따로 감지
+  → 죽은 프로세스는 에러를 보낼 수 없다. 감지 신호가 서버 쪽과 클라 쪽 두 개라 각각 처리한다
+- 데디 ↔ MatchServer 연결만 끊김: 레이드는 계속하고 데디가 3초마다 재접속 + Register. 결과를 보낼 때까지 복구 안 되면 그때 결과 처리를 정한다. 복귀 후 그 사람이 다시 들어오기 전까지 다음 시작은 불가
+  → 레이드 진행에는 MatchServer가 필요 없다 (결과 보고 때만 필요). 서버 문제로 파티가 손해 보면 안 된다
+- 클라 ↔ MatchServer 연결 끊김(레이드 중): 서버가 데디에 `S2D_Kick` → 데디가 그 클라를 내보낸다
+  → 세션이 없는 사람이 레이드에 남으면 결과·보상을 저장할 수 없다. 클라 스스로 나가는 방식은 클라를 믿어야 해서 서버 지시로 한다
+- 데디 쪽 언리얼 코드는 클라용 `UEKNetSubsystem`과 분리한 별도 서브시스템(`UEKDediLinkSubsystem` 가칭), `ShouldCreateSubsystem()`으로 데디에서만 생성. 소켓·프레이밍(`FEKNetWorker`)은 공유
+  → 같은 외부 서버라도 하는 일이 다르다 (클라: 로그인·방·UI 델리게이트 / 데디: 등록·하트비트·티켓, 끊기면 재접속). 한 클래스면 함수마다 "클라냐 데디냐" 분기가 생긴다
+
+#### 상태
+
+```
+방:   Waiting ─StartRaid→ ReadyCheck ─전원 수락→ Starting ─전원 도착→ InGame ─Result→ Waiting
+              ReadyCheck/Starting 에서 시간 초과·거절·이탈·서버 없음·Ack 실패·게이트 초과 → Waiting (StartCancelled)
+              (1차는 ReadyCheck 없이 Waiting → Starting)
+
+데디: Idle ─Allocate→ Reserved ─Ack→ WaitingForPlayers ─전원 PostLogin→ InGame ─Result→ Idle
+      Reserved: Ack 5초 없음 → 취소, Idle / WaitingForPlayers: 60초 초과 → Aborted
+      어느 상태든 하트비트 6초 없음 → Dead (목록에서 제거, 방에 ServerFailed)
+```
+→ 데디 Reserved가 있어야 Ack 전에 같은 데디를 다른 방에 또 주지 않는다
+
+#### 시퀀스 (1차, 성공 경로)
+
+```
+방장 → C2S_StartRaid
+서버: 방장인가, 인원 ≥ min, 방 Waiting, Idle 데디 있음 → S2C_StartRaidResult(Ok)
+서버: 방 Starting, 데디 Reserved, matchId·플레이어별 티켓 생성 → S2D_Allocate
+데디: 티켓 목록 저장, WaitingForPlayers, 60초 게이트 시작 → D2S_AllocateAck
+서버: 각 멤버에게 S2C_TravelToRaid(주소, 자기 티켓, matchId)
+클라: ClientTravel("ip:port?Ticket=..&Cid=..")
+데디: PreLogin 검사 통과 → 티켓 삭제 → PostLogin, 인원이 다 차면 InGame → D2S_Status(InGame)
+서버: 방 InGame → 멤버에게 RoomUpdate
+```
+
+#### 시간 제한 (설정값)
+
+| 항목 | 값 | 이유 |
+|---|---|---|
+| 준비 확인 | 15초 | 사람이 반응하는 시간 |
+| Ack 대기 | 5초 | LAN 왕복은 짧다. 넘으면 데디 이상 |
+| 티켓 만료 | 30초 (TravelToRaid 송신부터) | PreLogin은 맵 로딩 전에 일어난다 |
+| 도착 게이트 | 60초 (Ack부터) | 티켓 만료 + 로딩 시간보다 길어야 "만료"로 오판하지 않는다 |
+| 하트비트 | 2초 간격, 6초 초과 시 Dead | 3번 연속 놓치면 죽은 것으로 |
+| 최소 인원 | 기본 4, 개발 1 | 테스트 |
+
+#### 패킷
+
+클라 ↔ 서버 (50번대):
+
+| 번호 | 이름 | 본문 | 비고 |
+|---|---|---|---|
+| 50 | `C2S_StartRaid` | 없음 | 방장 |
+| 51 | `S2C_StartRaidResult` | `{"result"}` Ok, NotHost, NotEnoughMembers, AlreadyStarting, NoServerAvailable | 방장에게만 |
+| 52 | `S2C_ReadyCheck` | `{"deadlineSec":15}` | 전원, 2차 |
+| 53 | `C2S_ReadyResponse` | `{"accept":true}` | 2차 |
+| 54 | `S2C_ReadyState` | `{"characterId","accept"}` | 전원, 2차 |
+| 55 | `S2C_StartCancelled` | `{"reason","characterIds":[...]}` reason: ReadyTimeout, Declined, MemberLeft, NoServer, ServerFailed, PlayersMissing | 전원 |
+| 56 | `S2C_TravelToRaid` | `{"address":"ip:port","ticket","matchId"}` | 각자 자기 티켓만 |
+| 57 | `S2C_RaidEnded` | `{"reason"}` | 전원, 3차 |
+
+데디 ↔ 서버 (100/200번대):
+
+| 번호 | 이름 | 본문 | 비고 |
+|---|---|---|---|
+| 100 | `D2S_Register` | `{"ip","port","build"}` | 시작·재접속마다 |
+| 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
+| 101 | `D2S_Status` | `{"state","players"}` | 2초마다, 하트비트 겸용 |
+| 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
+| 103 | `D2S_AllocateAck` | `{"matchId","ok"}` | C2 |
+| 203 | `S2D_Cancel` | `{"matchId"}` | 시작 처리 중 취소 |
+| 104 | `D2S_PlayerLeft` | `{"matchId","characterId"}` | 3차 |
+| 102 | `D2S_Result` | `{"matchId","outcome","missing":[...]}` outcome: Cleared, Failed, Aborted | |
+| 202 | `S2D_Kick` | `{"matchId","characterId"}` | 3차 |
+
+#### 단계
+
+| 차수 | 내용 | 완료 기준 |
+|---|---|---|
+| 1차 (12/7 목표) | 데디 등록·하트비트(100/200/101), StartRaid → Allocate → Ack → TravelToRaid, 데디 PreLogin 티켓 검사, 방 `state` | 클라 2개(min 1~2)가 데디 맵에 들어감, 잘못된 티켓 거절 |
+| 2차 | 준비 확인(52~54), 게이트 초과 Aborted, StartCancelled 전체 | 안 누른 사람 이름 표시, 안 온 사람 때문에 취소 |
+| 3차 | 방장 위임, 레이드 중 이탈 → 종료 → 복귀(57/104), S2D_Kick, 데디 재접속 | 한 명 튕기면 전원 파티창(L_Town) |
+| 4차 | 프로세스 실행기(A2) | 데디를 손으로 안 켜도 됨 |
+
+1차 순서: 서버 데디 등록·하트비트(+ dummy_client 데디 흉내) → StartRaid·Allocate·Ack·TravelToRaid → 언리얼 데디 서브시스템·PreLogin. 언리얼 데디 빌드는 소스 엔진이 있는 PC에서만 되므로 마지막 단계가 일정상 가장 위험하다.
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
-- D2S_Register=100, D2S_Status=101, D2S_Result=102
-- S2D_RegisterAck=200, S2D_Allocate=201
+- D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_PlayerLeft=104 (103·104는 4-1 설계, 미구현)
+- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203 (202·203은 4-1 설계, 미구현)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`
   - 20~21: 캐릭터 `C2S_CharacterList`/`S2C_CharacterListResult` (2026-12-01). 요청 본문은 읽지 않고 세션의 accountId로 조회한다 (클라가 보낸 계정 값은 믿지 않는다)
-  - 30번대: 월드 선택 예정 (3-D). 방, 매칭은 그 뒤 (미정)
+  - 22~23: 캐릭터 선택 `C2S_SelectCharacter`/`S2C_SelectCharacterResult` (5-A)
+  - 30~33: 월드 목록·선택 (3-D)
+  - 40~49: 방 목록·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
+  - 50~57: 레이드 시작 (6단계, 4-1 설계, 미구현)
 
 ## 6. 구현 순서
 
@@ -102,7 +225,8 @@ CREATE TABLE accounts (
 4. 언리얼 로비 클라 래퍼 (접속, 프레이밍, 수신 스레드 -> 게임 스레드, Register/Login)
 5. 방 생성/목록/입장/퇴장/시작, 인원 변경 브로드캐스트
 6. 데디 서버 등록/상태 보고, 시작 시 할당 -> ClientTravel
-7. (M1 이후) 입장 티켓 검증, 결과 보고와 보상 저장(DB), 방장 위임, 재접속
+   - 2026-12-04: 설계 확정 (4-1). 입장 티켓 검증과 방장 위임은 6단계 1차·3차로 당겨옴
+7. (M1 이후) 결과 보고와 보상 저장(DB), 재접속(티켓 재발급)
 8. (M1 이후) 더미 클라이언트 100개 동시 접속 부하 테스트
    - (M1 이후) 월드별 캐릭터: V004로 `characters.world_id DEFAULT 1` 추가, `UNIQUE(account_id, world_id, slot)`, 이름 중복 범위(전체/월드) 결정, 캐릭터 4개는 그 월드에 처음 들어갈 때 생성, 캐릭터 목록은 `InWorld`에서만 세션 `worldId`로 조회
    - (M1 이후) 마을(같은 월드끼리 보이는 공간): 월드별로 나눌 대상은 방이 아니라 마을
