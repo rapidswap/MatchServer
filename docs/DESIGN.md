@@ -185,6 +185,55 @@ CREATE TABLE accounts (
 
 1차 순서: 서버 데디 등록·하트비트(+ dummy_client 데디 흉내) → StartRaid·Allocate·Ack·TravelToRaid → 언리얼 데디 서브시스템·PreLogin. 언리얼 데디 빌드는 소스 엔진이 있는 PC에서만 되므로 마지막 단계가 일정상 가장 위험하다.
 
+#### 1차-b 서버 설계 (StartRaid → Allocate → Ack → TravelToRaid, 2026-12-04)
+
+1차-a(데디 등록·하트비트, `D2S_Register`/`D2S_Status`, dummy_client `dedi`)는 완료. 아래는 그다음 단계.
+
+**선택**
+
+- 매치 정보는 `Room`에 둔다 (`state`, `matchId`, `dediSessionId`, `startedAt`, `acked`, `tickets`) + `DediInfo.roomId` 역링크
+  → Ack·Status는 데디 세션에서 오고 이탈은 방에서 시작된다. 양쪽에서 한 번에 찾는다. 별도 Match는 결과 처리(3차)에서 필요하면 분리. 두 링크는 `BeginStart`/`ResetStart`에서만 쓰고 지운다
+- 티켓은 `std::random_device` 128비트(hex 32자), `characterId → ticket`으로 Ack까지 방에 보관, Travel 송신 후 비운다
+  → 입장권은 추측할 수 없어야 한다(`mt19937`은 출력을 보면 예측 가능). Ack 전에는 클라에게 줄 수 없으니 그때까지 들고 있어야 한다
+- 데디 할당 상태(Reserved/WaitingForPlayers)의 주인은 서버. `D2S_Status`는 `players`와 InGame 진입 신호로만 쓴다
+  → 데디 보고는 최대 2초 늦다. 덮어쓰면 Reserved 중 늦은 Idle 때문에 같은 데디가 두 방에 할당된다
+- Ack 5초 초과는 그 데디를 끊는다 (정리는 `OnDisconnected` 한 곳)
+  → 같은 PC에서 5초 무응답은 멈춘 데디다. 재사용하면 다음 방도 실패한다
+- 실패 경로는 1차에 다 넣고 `CancelStart(room, reason, notifyDedi)` 하나로 모은다. `S2C_StartCancelled`는 1차 최소판(`reason`만)
+  → 하나라도 빠지면 방이 Starting에 갇힌다. 알림이 없으면 클라 UI가 "시작 중"에 멈춘다
+- 방 InGame은 데디 `D2S_Status(InGame)`(전원 도착) 기준. 서버도 `startedAt`부터 70초 안전장치
+  → 도착은 데디만 안다. 다른 프로세스를 기다리는 상태에는 서버 쪽 시간 제한이 반드시 있어야 한다
+- 설정은 `GameConfig{dediKey, minMembersToStart}`로 묶는다. `"raid":{"minMembersToStart":1}`, 없으면 4. 데디는 첫 번째 Idle
+  → 최소 인원의 안전한 기본값은 실제 규칙(4). 데디 고르기 기준은 실행기(4차)와 함께
+
+**데이터·enum**
+
+```
+RoomState: Waiting=0, (ReadyCheck=1, 2차), Starting=2, InGame=3   — 방 JSON에 "state"
+StartRaidResult: Ok=0, InvalidRequest=1, ServerError=5, NotHost=20, NotEnoughMembers=21, AlreadyStarting=22, NoServerAvailable=23
+CancelReason: MemberLeft=1, ServerFailed=2, PlayersMissing=3   (2차: ReadyTimeout, Declined)
+RoomResult::RoomInGame=12
+```
+
+**이벤트별 (검사 → 변경 → 전송)**
+
+| 이벤트 | 검사 | 변경 | 전송 |
+|---|---|---|---|
+| E1 `C2S_StartRaid` | 방에 있음 → 방장 → Waiting → 인원 ≥ min → Idle·`roomId==0` 데디 | `BeginStart`: matchId·티켓 발급, 방 Starting, 데디 Reserved, 양쪽 링크 | 방장 `StartRaidResult(Ok)`, 데디 `S2D_Allocate`, 나머지 `RoomUpdate` |
+| E2 `D2S_AllocateAck` | `dedi.roomId`의 방, `matchId` 일치, Starting·`!acked` (아니면 무시: 늦은·중복 Ack) | ok=false → `CancelStart(ServerFailed, false)` + 데디 Idle / ok=true → `acked`, 데디 WaitingForPlayers, 티켓 비움 | 멤버마다 `S2C_TravelToRaid{ip:port, 자기 티켓, matchId}` |
+| E3 `D2S_Status` | state=InGame, 방 Starting·acked | 방·데디 InGame | `RoomUpdate(InGame)` |
+| E4 `OnTick` | Starting·!acked·5초 / Starting·acked·70초 | 데디 Disconnect / `CancelStart(PlayersMissing, true)` | |
+| E5 멤버 이탈 (`LeaveRoom`) | 방 Starting | 빼기 **전에** `CancelStart(MemberLeft, true)` (방장도 취소 먼저, 해산은 그다음). InGame 이탈은 1차엔 그냥 뺀다 (Kick·종료는 3차) | |
+| E6 데디 끊김 | 연결된 방이 Starting / InGame | `CancelStart(ServerFailed, false)` / 1차 임시: 방 Waiting + `RoomUpdate` (3차에 `RaidEnded`) → 그다음 `dedis_.Remove` | |
+| `C2S_JoinRoom` | 방이 Waiting 아님 | | `RoomInGame(12)` |
+
+`CancelStart(room, reason, notifyDedi)`: ① notifyDedi이고 데디가 살아 있으면 `S2D_Cancel{matchId}`, 데디 Idle·`roomId=0` ② 방 Waiting, matchId·dediSessionId·acked·tickets 초기화 ③ 멤버 전원 `S2C_StartCancelled{reason}`
+→ 죽은 데디·스스로 거절한 데디에는 보낼 필요가 없다(notifyDedi=false)
+
+Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`RaidEnded`를 받아야 한다).
+
+**구현 파트**: A 데이터·설정·enum → B E1 → C E2·E3 → D `CancelStart`·E4~E6·Join 거절 → E dummy_client `raid` 모드 (성공, Ack 거절, Ack 초과, 멤버 이탈, 데디 끊김, 늦은 Ack 무시)
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
