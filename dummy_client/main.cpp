@@ -3,6 +3,7 @@
 #include "PacketDefs.h"
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -566,6 +567,137 @@ void RunParty(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[party] done: {} failed", g_partyFail);
 }
 
+// ===== 1차-a dedi: 데디 등록·하트비트 검사 =====
+
+// 서버와 같은 config/local.json의 dedi.key. 값은 출력하지 않는다.
+std::optional<std::string> LoadDediKeyForTest(const char* path)
+{
+	std::ifstream file(path);
+	if (!file)
+	{
+		return std::nullopt;
+	}
+
+	nlohmann::json j = nlohmann::json::parse(file, nullptr, false);
+	if (j.is_discarded() || !j.contains("dedi") || !j["dedi"].contains("key") || !j["dedi"]["key"].is_string())
+	{
+		return std::nullopt;
+	}
+	return j["dedi"]["key"].get<std::string>();
+}
+
+// ms 안에 서버가 연결을 끊으면 true. 그 사이 온 패킷은 버린다.
+// available()은 끊김과 "아직 안 옴"을 구분 못 하므로 실제로 읽어서 eof를 본다.
+bool ClosedWithin(Player& p, int ms)
+{
+	p.socket.non_blocking(true);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+	uint8_t buf[256];
+	bool closed = false;
+	while (std::chrono::steady_clock::now() < deadline)
+	{
+		asio::error_code ec;
+		p.socket.read_some(asio::buffer(buf), ec);
+		if (ec == asio::error::would_block)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			continue;
+		}
+		if (ec) // eof, connection_reset 등 = 서버가 끊음
+		{
+			closed = true;
+			break;
+		}
+	}
+	p.socket.non_blocking(false);
+	return closed;
+}
+
+Player ConnectDedi(asio::io_context& io, const std::string& name)
+{
+	Player p{ name, asio::ip::tcp::socket(io) };
+	asio::ip::tcp::resolver resolver(io);
+	asio::connect(p.socket, resolver.resolve("127.0.0.1", "7777"));
+	return p;
+}
+
+// ip는 숫자 대신 localhost (공개 레포에 IP를 남기지 않는다. 서버는 형식을 검사하지 않음)
+nlohmann::json MakeDediRegister(const std::string& key)
+{
+	return { {"instanceId", "dummy-dedi"}, {"ip", "localhost"}, {"port", 7778}, {"build", "dev"}, {"key", key} };
+}
+
+// 응답을 기다리지 않고 보내기만 (Status는 응답이 없고, 거절은 응답 대신 끊김)
+void SendOnly(Player& p, PacketId id, const nlohmann::json& j)
+{
+	auto packet = MakePacket(id, j.dump());
+	asio::write(p.socket, asio::buffer(packet));
+	spdlog::info("[dedi] {} sent id={}", p.name, static_cast<uint16_t>(id)); // 본문엔 키가 있을 수 있어 찍지 않는다
+}
+
+void RunDedi()
+{
+	auto key = LoadDediKeyForTest("config/local.json");
+	if (!key)
+	{
+		spdlog::error("[dedi] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+		++g_partyFail;
+		return;
+	}
+
+	asio::io_context io;
+
+	// 1) 등록 → Ack
+	Player d = ConnectDedi(io, "dedi");
+	SendOnly(d, PacketId::D2S_Register, MakeDediRegister(*key));
+	auto ack = RecvWithin(d, 2000);
+	Check(ack && ack->first == static_cast<uint16_t>(PacketId::S2D_RegisterAck) && ack->second.value("serverId", 0) > 0,
+		"1 register -> ack serverId");
+
+	// 2) 2초마다 Status 6번 = 12초. 하트비트(6초)도, 로그인 타임아웃(10초)도 안 걸려야 한다
+	bool alive = true;
+	auto lastStatusAt = std::chrono::steady_clock::now();
+	for (int i = 0; i < 6 && alive; ++i)
+	{
+		SendOnly(d, PacketId::D2S_Status, { {"state", 0}, {"players", 0} });
+		lastStatusAt = std::chrono::steady_clock::now();
+		alive = !ClosedWithin(d, 2000);
+	}
+	Check(alive, "2 status every 2s for 12s -> still connected");
+
+	// 3) Status를 멈추면 마지막 Status 기준 6~7초 안에 끊겨야 한다 (너무 빨리 끊어도 실패)
+	//    기준은 "멈춘 시각"이 아니라 "마지막으로 보낸 시각" (서버의 lastStatusAt과 같은 기준)
+	const bool kicked = ClosedWithin(d, 7000);
+	const double sec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lastStatusAt).count() / 1000.0;
+	Check(kicked && sec >= 5.5, "3 status stopped -> kicked after " + std::to_string(sec) + "s");
+
+	// 4) 틀린 키 → 응답 없이 끊김
+	Player wrongKey = ConnectDedi(io, "wrongKey");
+	SendOnly(wrongKey, PacketId::D2S_Register, MakeDediRegister(*key + "x"));
+	Check(ClosedWithin(wrongKey, 1000), "4 wrong key -> disconnected");
+
+	// 5) 등록 없이 Status → 끊김
+	Player noReg = ConnectDedi(io, "noReg");
+	SendOnly(noReg, PacketId::D2S_Status, { {"state", 0}, {"players", 0} });
+	Check(ClosedWithin(noReg, 1000), "5 status without register -> disconnected");
+
+	// 6) 등록한 데디가 플레이어 패킷(C2S_Login) → 끊김
+	Player asPlayer = ConnectDedi(io, "asPlayer");
+	SendOnly(asPlayer, PacketId::D2S_Register, MakeDediRegister(*key));
+	RecvWithin(asPlayer, 2000); // Ack
+	SendOnly(asPlayer, PacketId::C2S_Login, { {"id", "x"}, {"password", "x"} });
+	Check(ClosedWithin(asPlayer, 1000), "6 dedi sends C2S_Login -> disconnected");
+
+	// 7) 같은 연결에서 두 번 등록 → 끊김
+	Player twice = ConnectDedi(io, "twice");
+	SendOnly(twice, PacketId::D2S_Register, MakeDediRegister(*key));
+	RecvWithin(twice, 2000); // Ack
+	SendOnly(twice, PacketId::D2S_Register, MakeDediRegister(*key));
+	Check(ClosedWithin(twice, 1000), "7 register twice -> disconnected");
+
+	spdlog::info("[dedi] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -579,6 +711,7 @@ int main(int argc, char* argv[])
 	//         selectchar <id> <password> (5-A: 캐릭터 선택 거절·성공·변경 검사)
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
+	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -673,9 +806,15 @@ int main(int argc, char* argv[])
 			RunParty(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "dedi")
+		{
+			socket.close(); // dedi는 자기 연결을 따로 만든다
+			RunDedi();
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|dedi)", mode);
 			return 1;
 		}
 
