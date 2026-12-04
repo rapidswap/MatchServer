@@ -36,6 +36,11 @@ private:
 	void HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleLeaveRoom(const std::shared_ptr<ISession>& session);
 
+	// 데디 패킷 라우팅. 상태와 패킷이 맞지 않으면 끊는다.
+	void HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body);
+	void HandleDediRegister(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	void HandleDediStatus(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+
 	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게는 아무것 보내지 않는다.
 	void LeaveRoom(PlayerSession& playerSession);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).

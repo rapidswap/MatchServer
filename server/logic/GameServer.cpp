@@ -79,6 +79,26 @@ namespace
 
 		return  { {"roomId", room.roomId}, {"title", room.title}, {"maxMembers", kMaxRoomMembers}, {"members", std::move(members)} };
 	}
+
+	// 100 ~ 199 범위는 전부 데디 -> 서버 패킷.
+	bool IsDediPacket(PacketId packetId)
+	{
+		const uint16_t packetNumber = static_cast<uint16_t>(packetId);
+		return packetNumber >= 100 && packetNumber < 200;
+	}
+
+	// 0 이상 max 이하의 정수 필드. 없거나, 음수, 소수, 문자열이면 false.
+	bool GetUInt(const nlohmann::json& req, const char* key, uint64_t max, uint64_t& out)
+	{
+		auto it = req.find(key);
+		if (it == req.end() || !it->is_number_unsigned())
+		{
+			return false;
+		}
+
+		out = it->get<uint64_t>();
+		return out <= max;
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -93,6 +113,13 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 	if (!playerSession)
 	{
 		return; // 이미 해제 처리된 연결.
+	}
+
+	// 데디는 플레이어 검사(로그인 여부)와 상관없는 다른 종류의 연결. 먼저 가른다.
+	if (IsDediPacket(id) || playerSession->state == LoginState::Dedi)
+	{
+		HandleDediPacket(session, *playerSession, id, body);
+		return;
 	}
 
 	const bool isAuthPacket = (id == PacketId::C2S_Register || id == PacketId::C2S_Login);
@@ -210,6 +237,14 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 		LeaveRoom(*playerSession); // 방장이면 일단 해산, 아니면 남은 사람에게 RoomUpdate.
 	}
 
+	if (const DediInfo* dedi = dedis_.Find(session->Id()))
+	{
+		spdlog::info("[Dedi] serverId={} removed", dedi->serverId);
+		
+		// TODO: 이 데디에 할당 중이던 방을 Waiting으로 되돌리고 멤버에게 알림.
+		dedis_.Remove(session->Id());
+	}
+
 	sessions_.Remove(session->Id());
 	spdlog::info("[Logic] session {} disconnected", session->Id());
 }
@@ -217,11 +252,12 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 {
 	constexpr auto kLoginTimeout = std::chrono::seconds(10);
+	constexpr auto kDediTimeout = std::chrono::seconds(6); // Status 2초 x 3번 놓침.
 
 	std::vector <std::shared_ptr<ISession>> expired;
 	sessions_.ForEach([&](PlayerSession& playerSession)
 		{
-			if (!IsLoggedIn(playerSession.state) && now - playerSession.connectedAt >= kLoginTimeout)
+			if (!IsLoggedIn(playerSession.state) && playerSession.state != LoginState::Dedi && now - playerSession.connectedAt >= kLoginTimeout)
 			{
 				expired.push_back(playerSession.session);
 			}
@@ -231,6 +267,24 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 	{
 		spdlog::info("[Logic] session {} login timeout, disconnect", s->Id());
 		s->Disconnect();
+	}
+
+	// 데디 하트비트. 여기서는 끊기만 한다. (정리는 OnDisconnected)
+	std::vector<uint64_t> deadDedis;
+	dedis_.ForEach([&](DediInfo& dedi)
+		{
+			if (now - dedi.lastStatusAt >= kDediTimeout)
+			{
+				deadDedis.push_back(dedi.sessionId);
+			}
+		});
+	for (uint64_t sessionId : deadDedis)
+	{
+		if (PlayerSession* playerSession = sessions_.Find(sessionId))
+		{
+			spdlog::warn("[Dedi] session {} heartbeat timeout, disconnect", sessionId);
+			playerSession->session->Disconnect();
+		}
 	}
 }
 
@@ -591,6 +645,107 @@ void GameServer::HandleLeaveRoom(const std::shared_ptr<ISession>& session)
 
 	LeaveRoom(*playerSession);
 	SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::Ok} });
+}
+
+void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)
+{
+	const bool canRegister = (packetId == PacketId::D2S_Register && playerSession.state == LoginState::Connected);
+	const bool canStatus = (packetId == PacketId::D2S_Status && playerSession.state == LoginState::Dedi);
+
+	if (!canRegister && !canStatus)
+	{
+		spdlog::warn("[Dedi] session {} packet id={} not allowed in state {}, disconnect",
+			session->Id(), static_cast<uint16_t>(packetId), static_cast<int>(playerSession.state));
+		session->Disconnect();
+		return;
+	}
+
+	nlohmann::json req;
+	if (!ParseObject(*session, packetId, body, req))
+	{
+		return;
+	}
+
+	if (canRegister)
+	{
+		HandleDediRegister(session, playerSession, req);
+	}
+	else
+	{
+		HandleDediStatus(session, req);
+	}
+}
+
+void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	// 1. 키 먼저. 틀리면 이유를 알려 주지 않고 끊는다. (키 값은 절대 로그에 안남긴다.)
+	std::string key;
+	if (!dediKey_ || !GetString(req, "key", 128, key) || key != *dediKey_)
+	{
+		spdlog::warn("[Dedi] session {} register rejected (key), disconnect", session->Id());
+		session->Disconnect();
+		return;
+	}
+
+	// 2. 나머지 빌드.
+	DediInfo info;
+	info.sessionId = session->Id();
+	uint64_t port = 0;
+
+	if (!GetString(req, "instanceId", 64, info.instanceId)
+		|| !GetString(req, "ip", 64, info.ip)
+		|| !GetString(req, "build", 64, info.build)
+		|| !GetUInt(req, "port", 65535, port) || port == 0)
+	{
+		spdlog::warn("[Dedi] session {} register bad fields, disconnect", session->Id());
+		session->Disconnect();
+		return;
+	}
+	
+	info.port = static_cast<uint16_t>(port);
+	info.lastStatusAt = std::chrono::steady_clock::now(); // 등록 순간을 첫 하트비트로 친다.
+
+	// 3. 상태 바꾸고 등록, Ack.
+	playerSession.state = LoginState::Dedi;
+	const DediInfo& added = dedis_.Add(std::move(info));
+
+	spdlog::info("[Dedi] session {} registered serverId={} port={} build={}", session->Id(), added.serverId, added.port, added.build);
+	SendJson(*session, PacketId::S2D_RegisterAck, { {"serverId",added.serverId} });
+}
+
+void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	DediInfo* dedi = dedis_.Find(session->Id());
+	if (!dedi)
+	{
+		// 상태는 Dedi인데 기록이 없다 == 코드 버그. 그래도 서버는 죽지 않게 끊는다.
+		spdlog::error("[Dedi] session {} is Dedi but not in DediManager, disconnect", session->Id());
+		session->Disconnect();
+		return;
+	}
+
+	uint64_t state = 0;
+	uint64_t players = 0;
+
+	// 서버만 쓰는 상태
+	if (!GetUInt(req, "state", static_cast<uint64_t>(DediState::InGame), state) || state == static_cast<uint64_t>(DediState::Reserved) || !GetUInt(req,"players",64,players))
+	{
+		spdlog::warn("[Dedi] serverId={} bad status, disconnect",dedi->serverId);
+		session->Disconnect();
+		return;
+	}
+
+	const DediState newState = static_cast<DediState>(state);
+	if (newState != dedi->state)
+	{
+		spdlog::info("[Dedi] serverId={} state {} -> {}", dedi->serverId, static_cast<int>(dedi->state), state);
+	}
+
+	// TODO: 서버가 Reserved로 바꿔 둔 동안 데디가 보내는 Idle은 덮어쓰지 않기.
+	dedi->state = newState;
+	dedi->players = static_cast<uint32_t>(players);
+	dedi->lastStatusAt = std::chrono::steady_clock::now();
+
 }
 
 void GameServer::LeaveRoom(PlayerSession& playerSession)
