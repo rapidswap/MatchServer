@@ -193,7 +193,7 @@ CREATE TABLE accounts (
 
 - 매치 정보는 `Room`에 둔다 (`state`, `matchId`, `dediSessionId`, `startedAt`, `acked`, `tickets`) + `DediInfo.roomId` 역링크
   → Ack·Status는 데디 세션에서 오고 이탈은 방에서 시작된다. 양쪽에서 한 번에 찾는다. 별도 Match는 결과 처리(3차)에서 필요하면 분리. 두 링크는 `BeginStart`/`ResetStart`에서만 쓰고 지운다
-- 티켓은 `std::random_device` 128비트(hex 32자), `characterId → ticket`으로 Ack까지 방에 보관, Travel 송신 후 비운다
+- 티켓은 libsodium `randombytes_buf` 128비트(hex 32자, 암호용 난수라 추측 불가), `characterId → ticket`으로 Ack까지 방에 보관, Travel 송신 후 비운다
   → 입장권은 추측할 수 없어야 한다(`mt19937`은 출력을 보면 예측 가능). Ack 전에는 클라에게 줄 수 없으니 그때까지 들고 있어야 한다
 - 데디 할당 상태(Reserved/WaitingForPlayers)의 주인은 서버. `D2S_Status`는 `players`와 InGame 진입 신호로만 쓴다
   → 데디 보고는 최대 2초 늦다. 덮어쓰면 Reserved 중 늦은 Idle 때문에 같은 데디가 두 방에 할당된다

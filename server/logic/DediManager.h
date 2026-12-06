@@ -30,6 +30,9 @@ public:
 	DediInfo* Find(uint64_t sessionId);
 	void Remove(uint64_t sessionId);
 
+	// 할당 가능한 첫 데디(Idle이고 방에 묶이지 않음). 없으면 nullptr.
+	DediInfo* FindIdle();
+
 	// 원소를 보거나 고치는 것까지만 (추가/삭제 금지)
 	template<typename F>
 	void ForEach(F&& fn)

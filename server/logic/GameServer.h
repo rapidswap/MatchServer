@@ -37,6 +37,8 @@ private:
 	void HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleLeaveRoom(const std::shared_ptr<ISession>& session);
 
+	void HandleStartRaid(const std::shared_ptr<ISession>& session);
+
 	// 데디 패킷 라우팅. 상태와 패킷이 맞지 않으면 끊는다.
 	void HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body);
 	void HandleDediRegister(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
@@ -46,6 +48,9 @@ private:
 	void LeaveRoom(PlayerSession& playerSession);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
+
+	// 방,데디를 시작 상태로 묶는다. 두 링크(room.dediSessionId, dedi.roomId)는 여기와 ResetStart에서만 바꾼다.
+	void BeginStart(Room& room, DediInfo& dedi);
 
 private:
 	IAccountStore& store_;
