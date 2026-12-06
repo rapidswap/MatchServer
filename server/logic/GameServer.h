@@ -3,6 +3,7 @@
 #include "SessionManager.h"
 #include "RoomManager.h"
 #include "DediManager.h"
+#include "db/DbConfig.h"
 
 #include <optional>
 #include <string>
@@ -13,7 +14,7 @@ class IAccountStore;
 class GameServer :public INetworkHandler
 {
 public:
-	explicit GameServer(IAccountStore& store, std::optional<std::string> dediKey) :store_(store),dediKey_(std::move(dediKey)) {}
+	explicit GameServer(IAccountStore& store, GameConfig gameConfig) :store_(store), gameConfig_(std::move(gameConfig)) {}
 
 	void OnConnected(std::shared_ptr<ISession> session) override;
 	void OnPacket(std::shared_ptr<ISession> session, PacketId id, std::vector<uint8_t> body) override;
@@ -49,11 +50,13 @@ private:
 private:
 	IAccountStore& store_;
 
-	std::optional<std::string> dediKey_; // nullopt면 데디 등록 전부 거절.
+	GameConfig gameConfig_;		// dediKey가 nullopt면 데디 등록 전부 거절.
 
 	DediManager dedis_;
 
 	SessionManager sessions_;
 
 	RoomManager rooms_;
+
+	uint64_t nextMatchId_ = 1;	// 레이드 시작마다 발급 (1차-b)
 };

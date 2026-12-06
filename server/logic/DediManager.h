@@ -19,6 +19,7 @@ struct DediInfo
 	DediState state = DediState::Idle;
 	uint32_t players = 0;
 	std::chrono::steady_clock::time_point lastStatusAt;		// 마지막 하트비트. OnTick이 이걸 읽는다.
+	uint64_t roomId = 0;									// 할당된 방 (Room.dediSessionId와 짝). 0이면 비어 있음.
 };
 
 class DediManager

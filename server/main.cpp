@@ -44,7 +44,7 @@ int main()
 			return 1;
 		}
 
-		GameServer gameServer(accountStore,LoadDediKey("config/local.json"));
+		GameServer gameServer(accountStore,LoadGameConfig("config/local.json"));
 
 
 		// 1초마다 로직 틱. 타이머를 logicIo에 걸었으므로 콜백(OnTick)은 로직 스레드에서 실행된다.

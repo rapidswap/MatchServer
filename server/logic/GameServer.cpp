@@ -78,7 +78,8 @@ namespace
 				});
 		}
 
-		return  { {"roomId", room.roomId}, {"title", room.title}, {"maxMembers", kMaxRoomMembers}, {"members", std::move(members)} };
+		return  { {"roomId", room.roomId}, {"title", room.title}, {"state", room.state},
+			{"maxMembers", kMaxRoomMembers}, {"members", std::move(members)} };
 	}
 
 	// 100 ~ 199 범위는 전부 데디 -> 서버 패킷.
@@ -706,7 +707,7 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 {
 	// 1. 키 먼저. 틀리면 이유를 알려 주지 않고 끊는다. (키 값은 절대 로그에 안남긴다.)
 	std::string key;
-	if (!dediKey_ || dediKey_->empty() || !GetString(req, "key", 128, key) || !ConstantTimeEquals(key, *dediKey_))
+	if (!gameConfig_.dediKey || !GetString(req, "key", 128, key) || !ConstantTimeEquals(key, *gameConfig_.dediKey))
 	{
 		spdlog::warn("[Dedi] session {} register rejected (key), disconnect", session->Id());
 		DisconnectSession(playerSession);

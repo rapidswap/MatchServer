@@ -1,5 +1,8 @@
 #pragma once
 
+#include "PacketDefs.h"
+
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -26,6 +29,14 @@ struct Room
 	std::string title;
 	uint64_t hostSessionId = 0;
 	std::vector<RoomMember> members;
+
+	// 레이드 시작. BeginStart / ResetStart에서만 바꾼다.
+	RoomState state = RoomState::Waiting;
+	uint64_t matchId = 0;								// 0이면 진행 중인 시작 없음.
+	uint64_t dediSessionId = 0;							// 할당한 데디 (DediInfo.roomId와 짝).
+	std::chrono::steady_clock::time_point startedAt;	// Ack 5초·도착 70초 기준
+	bool acked = false;
+	std::unordered_map<uint64_t, std::string> tickets;	// characterId -> ticket. Travel 보낸 뒤 비운다.
 };
 
 class RoomManager
@@ -40,6 +51,16 @@ public:
 	void ForEach(F&& fn) const
 	{
 		for (const auto& [id, room] : rooms_)
+		{
+			fn(room);
+		}
+	}
+
+	// OnTick에서 방 상태를 보고 고칠 때 (추가/삭제 금지).
+	template<typename F>
+	void ForEach(F&& fn)
+	{
+		for (auto& [id, room] : rooms_)
 		{
 			fn(room);
 		}

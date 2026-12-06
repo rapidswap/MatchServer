@@ -1,4 +1,5 @@
 #include "DbConfig.h"
+#include "logic/RoomManager.h"
 #include <fstream>
 
 std::optional<DbConfig> LoadDbConfig(const std::string& path)
@@ -33,43 +34,64 @@ std::optional<DbConfig> LoadDbConfig(const std::string& path)
 	}
 }
 
-std::optional<std::string> LoadDediKey(const std::string& path)
+GameConfig LoadGameConfig(const std::string& path)
 {
+	GameConfig gameConfig;
+
 	std::ifstream file(path);
 	if (!file)
 	{
-		spdlog::error("[DediConfig] cannot open {}", path);
-		return std::nullopt;
+		spdlog::error("[GameConfig] cannot open {}", path);
+		return gameConfig;
 	}
 
-	// parse_error의 what()에는 파일 일부(비밀 키·비밀번호 포함 가능)가 실리므로 예외 대신 false 파싱.
-	const nlohmann::json dediJson = nlohmann::json::parse(file, nullptr, false);
-	if (dediJson.is_discarded() || !dediJson.is_object())
+	// 파싱 예외 메시지에는 파일 일부 (비밀값)가 실리므로 예외 없이 파싱한다.
+	const nlohmann::json json = nlohmann::json::parse(file, nullptr, false);
+	if (json.is_discarded() || !json.is_object())
 	{
-		spdlog::warn("[DediConfig] invalid json in {} (dedi register disabled)", path);
-		return std::nullopt;
+		spdlog::error("[GameConfig] bad json {}", path);
+		return gameConfig;
 	}
 
-	auto dediIt = dediJson.find("dedi");
-	if (dediIt == dediJson.end() || !dediIt->is_object())
+	// dedi.key
+	if (auto dedi = json.find("dedi"); dedi != json.end() && dedi->is_object())
 	{
-		spdlog::warn("[DediConfig] no dedi.key in {} (dedi register disabled)", path);
-		return std::nullopt;
+		if (auto key = dedi->find("key"); key != dedi->end() && key->is_string() && !key->get_ref<const std::string&>().empty())
+		{
+			gameConfig.dediKey = key->get<std::string>();
+		}
 	}
 
-	auto keyIt = dediIt->find("key");
-	if (keyIt == dediIt->end() || !keyIt->is_string())
+	if (gameConfig.dediKey)
 	{
-		spdlog::warn("[DediConfig] no dedi.key in {} (dedi register disabled)", path);
-		return std::nullopt;
+		spdlog::info("[GameConfig] dedi key loaded ({} chars)", gameConfig.dediKey->size()); // 값은 찍지 않음.
+	}
+	else
+	{
+		spdlog::warn("[GameConfig] no dedi.key, dedi register disabled");
 	}
 
-	std::string key = keyIt->get<std::string>();
-	if (key.empty())
+	// raid.minMembersToStart
+	if (auto raid = json.find("raid"); raid != json.end() && !raid->is_object())
 	{
-		spdlog::warn("[DediConfig] dedi.key is empty, dedi register disabled");
-		return std::nullopt;
+		spdlog::warn("[GameConfig] raid must be an object, use defaults");
 	}
-	spdlog::info("[DediConfig] dedi key loaded ({} chars)", key.size()); // 값은 찍지 않는다
-	return key;
+	else if (raid != json.end())
+	{
+		if (auto min = raid->find("minMembersToStart"); min != raid->end())
+		{
+			if (min->is_number_unsigned() && min->get<uint64_t>() >= 1 && min->get<uint64_t>() <= kMaxRoomMembers)
+			{
+				gameConfig.minMembersToStart = static_cast<uint32_t>(min->get<uint64_t>());
+			}
+			else
+			{
+				spdlog::warn("[GameConfig] raid.minMembersToStart must be 1~{}, use {}", kMaxRoomMembers, gameConfig.minMembersToStart);
+			}
+		}
+	}
+
+	spdlog::info("[GameConfig] minMembersToStart={}", gameConfig.minMembersToStart);
+
+	return gameConfig;
 }

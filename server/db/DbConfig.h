@@ -17,6 +17,11 @@ struct DbConfig
 // 파일이 없거나 형식이 틀리면 에러 로그를 남기고 nullopt.
 std::optional<DbConfig> LoadDbConfig(const std::string& path);
 
-// config/local.json의 "dedi","key" 없거나 비어있으면 nullopt (데디 등록을 전부 거절하게 된다).
-// 키 값은 로그에 절대 찍지 않는다.
-std::optional<std::string> LoadDediKey(const std::string& path);
+// config/local.json의 게임 설정. 항목이 없으면 안전한 기본값을 쓴다 (서버는 뜬다).
+struct GameConfig
+{
+	std::optional<std::string> dediKey;	// "dedi"."key". 없으면 데디 등록 전부 거절. 값은 로그에 찍지 않는다.
+	uint32_t minMembersToStart = 4;		// "raid"."minMembersToStart" (1~4). 개발 중엔 1
+};
+
+GameConfig LoadGameConfig(const std::string& path);

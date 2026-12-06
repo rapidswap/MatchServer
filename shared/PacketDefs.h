@@ -45,7 +45,7 @@ enum class PacketId : uint16_t
 	C2S_RoomList				= 40, // 본문 없음. 목록은 InWorld면 받을 수 있다 (캐릭터 선택 전이어도)
 	S2C_RoomListResult			= 41, // {"result":0, "rooms":[{"roomId":1,"title":"...","hostName":"...","memberCount":1, "maxMembers":4}]}
 	C2S_CreateRoom				= 42, // {"title":"..."} (1~64바이트).
-	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","maxMembers":4,
+	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","state":0,"maxMembers":4,
 	                                  // "members":[{"characterId":21,"name":"...","classId":1,"level":1,"worldId":1,"isHost":true}]}}
 	
 	C2S_JoinRoom				= 44, // {"roomId":1}
@@ -55,15 +55,27 @@ enum class PacketId : uint16_t
 	S2C_RoomUpdate				= 48, // {"room":{...}}  인원이 바뀌면 "남아 있는 다른 멤버"에게. 요청한 본인은 Result로 받는다
 	S2C_RoomClosed				= 49, // {"roomId":1}  방장이 나가서 해산됨 → 남은 멤버에게. 받은 클라는 방 밖 상태로
 
+	// 레이드 시작 (방장만).
+	C2S_StartRaid				= 50, // 본문 없음
+	S2C_StartRaidResult			= 51, // {"result":0}  방장에게만. Ok는 "시작 처리를 시작했다" (이후 실패는 StartCancelled)
+
+	// 52 ~ 54: 준비 확인 (2차)
+	S2C_StartCancelled			= 55, // {"reason":1}  방 멤버 전원 (CancelReason)
+	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
+	// 57: S2C_RaidEnded (3차)
+
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId":"guid","ip":"...","port":7777,"build":"...","key":"..."}
 	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
 	D2S_Status					= 101, // {"state":0,"players":0}  2초마다 (하트비트 겸용). 6초 동안 없으면 끊는다.
 	D2S_Result					= 102,
+	D2S_AllocateAck				= 103, // {"matchId":1,"ok":true}  Allocate를 받고 티켓을 저장한 뒤
 
 	// 200 ~ 299: 서버 -> 데디.
 	S2D_RegisterAck				= 200, // {"serverId":1}
-	S2D_Allocate				= 201,
+	S2D_Allocate				= 201, // {"matchId":1,"expireSec":30,"players":[{"characterId":1,"ticket":"...","name":"...","classId":1}]}
+	// 202: S2D_Kick (3차)
+	S2D_Cancel					= 203, // {"matchId":1}  시작 처리 중 취소 → 티켓 폐기, Idle로
 };
 
 enum class AuthResult : uint8_t
@@ -83,6 +95,7 @@ enum class RoomResult : uint8_t
 	ServerError				= 5,
 	RoomNotFound			= 10, // 5-C
 	RoomFull				= 11, // 5-C
+	RoomInGame				= 12, // 시작 중, 레이드 중인 방에 입장.
 };
 
 // 데디 상태. 언리얼 데디 쪽과 번호를 맞춘다.(D2S_Status의 "state").
@@ -92,4 +105,31 @@ enum class DediState : uint8_t
 	Reserved				= 1, // 서버가 할당을 보냄, 데디 Ack 대기 (서버만 쓰는 상태).
 	WaitingForPlayers		= 2, // Ack함, 플레이어 도착 대기 (도착 게이트).
 	InGame					= 3, // 레이드 진행 중.
+};
+
+// 방 상태 (방 JSON의 "state"). 언리얼과 번호를 맞춘다.
+enum class RoomState : uint8_t
+{
+	Waiting					= 0, // 모집 중.
+	// ReadyCheck			= 1, (2차)
+	Starting				= 2, // 데디 할당 ~ 전원 도착 전.
+	InGame					= 3, // 레이드 진행 중.
+};
+
+enum class StartRaidResult : uint8_t
+{
+	Ok						= 0,
+	InvalidRequest			= 1, // 방에 없음.
+	ServerError				= 5,
+	NotHost					= 20,
+	NotEnoughMembers		= 21, // 인원 < minMembersToStart.
+	AlreadyStarting			= 22, // 방이 Waiting이 아님.
+	NoServerAvailable		= 23, // 빈 데디 없음.
+};
+
+enum class CancelReason : uint8_t
+{
+	MemberLeft				= 1, // 시작 중 멤버 이탈·끊김.
+	ServerFailed			= 2, // 데디 거절·Ack 초과·데디 끊김.
+	PlayersMissing			= 3, // 70초 안에 전원 도착 안함.
 };
