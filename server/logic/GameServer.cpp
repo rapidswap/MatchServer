@@ -102,6 +102,18 @@ namespace
 		return out <= max;
 	}
 
+	bool GetBool(const nlohmann::json& req, const char* key, bool& out)
+	{
+		auto it = req.find(key);
+		if (it == req.end() || !it->is_boolean())
+		{
+			return false;
+		}
+
+		out = it->get<bool>();
+		return true;
+	}
+
 	// 종료 예약. 실제 맵 정리는 OnDisconnected에서만 하되, 그 사이 큐에 남은 패킷은 OnPacket에서 무시한다.
 	void DisconnectSession(PlayerSession& playerSession)
 	{
@@ -766,8 +778,9 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 {
 	const bool canRegister = (packetId == PacketId::D2S_Register && playerSession.state == LoginState::Connected);
 	const bool canStatus = (packetId == PacketId::D2S_Status && playerSession.state == LoginState::Dedi);
+	const bool canAck = (packetId == PacketId::D2S_AllocateAck && playerSession.state == LoginState::Dedi);
 
-	if (!canRegister && !canStatus)
+	if (!canRegister && !canStatus && !canAck)
 	{
 		spdlog::warn("[Dedi] session {} packet id={} not allowed in state {}, disconnect",
 			session->Id(), static_cast<uint16_t>(packetId), static_cast<int>(playerSession.state));
@@ -786,9 +799,13 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	{
 		HandleDediRegister(session, playerSession, req);
 	}
-	else
+	else if (canStatus)
 	{
 		HandleDediStatus(session, playerSession, req);
+	}
+	else
+	{
+		HandleDediAllocateAck(session, playerSession, req);
 	}
 }
 
@@ -853,7 +870,7 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 
 	// 할당 상태의 주인은 서버. 방에 묶인 데디의 보고 state는 덮어 쓰지 않는다.
 	// 데디 보고는 최대 2초 늦는다. Reserved 중 늦은 Idle을 받아들이면 같은 데디가 두 방에 할당 된다.
-	// 묶인 데디의 InGame 신호는 나중에 처리.
+	// 묶인 데디는 InGame 신호(전원 도착)만 받는다.
 	if (dedi->roomId == 0)
 	{
 		const DediState newState = static_cast<DediState>(state);
@@ -864,9 +881,76 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 
 		dedi->state = newState;
 	}
+	else if (static_cast<DediState>(state) == DediState::InGame && dedi->state == DediState::WaitingForPlayers)
+	{
+		Room* room = rooms_.Find(dedi->roomId);
+		if (room && room->dediSessionId == dedi->sessionId && room->state == RoomState::Starting && room->acked)
+		{
+			room->state = RoomState::InGame;
+			dedi->state = DediState::InGame;
+			spdlog::info("[Raid] room {} matchId={} in game", room->roomId, room->matchId);
+			BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }); // 전원
+		}
+	}
 
 	dedi->players = static_cast<uint32_t>(players);
 	dedi->lastStatusAt = std::chrono::steady_clock::now();
+}
+
+void GameServer::HandleDediAllocateAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = dedis_.Find(session->Id());
+	if (!dedi)
+	{
+		spdlog::error("[Dedi] session {} is Dedi but not in DediManager, disconnect", session->Id());
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	uint64_t matchId = 0;
+	bool ok = false;
+	if (!GetUInt(req, "matchId", UINT64_MAX, matchId) || matchId == 0 || !GetBool(req, "ok", ok))
+	{
+		spdlog::warn("[Dedi] serverId={} bad allocate ack, disconnect", dedi->serverId);
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	// 늦은·중복 Ack (이미 취소됐거나 이미 Ack함) → 무시. 끊지 않는다.
+	Room* room = (dedi->roomId != 0) ? rooms_.Find(dedi->roomId) : nullptr;
+	if (!room || room->dediSessionId != dedi->sessionId || room->matchId != matchId || room->state != RoomState::Starting || room->acked)
+	{
+		spdlog::info("[Dedi] serverId={} stale allocate ack matchId={}, ignore", dedi->serverId, matchId);
+		return;
+	}
+
+	if (!ok)
+	{
+		// TODO(파트 D): CancelStart(ServerFailed, false) + 데디 Idle.
+		spdlog::warn("[Raid] room {} matchId={} dedi refused allocate", room->roomId, matchId);
+		return;
+	}
+
+	room->acked = true;
+	dedi->state = DediState::WaitingForPlayers;
+
+	// 멤버마다 자기 티켓만, 티켓 값은 로그 금지.
+	const std::string address = dedi->ip + ":" + std::to_string(dedi->port);
+	for (const RoomMember& member : room->members)
+	{
+		PlayerSession* memberSession = sessions_.Find(member.sessionId);
+		auto ticket = room->tickets.find(member.characterId);
+		if (!memberSession || memberSession->disconnecting || ticket == room->tickets.end())
+		{
+			continue; // 끊긴(끊기는) 멤버는 파트 D에서 시작 취소로 처리된다.
+		}
+
+		SendJson(*memberSession->session, PacketId::S2C_TravelToRaid,
+			{ {"address", address}, {"ticket", ticket->second}, {"matchId", matchId} });
+	}
+	room->tickets.clear();
+
+	spdlog::info("[Raid] room {} matchId={} acked, travel sent", room->roomId, matchId);
 }
 
 void GameServer::LeaveRoom(PlayerSession& playerSession)
