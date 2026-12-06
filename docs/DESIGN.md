@@ -226,9 +226,13 @@ RoomResult::RoomInGame=12
 | E5 멤버 이탈 (`LeaveRoom`) | 방 Starting | 빼기 **전에** `CancelStart(MemberLeft, true)` (방장도 취소 먼저, 해산은 그다음). InGame 이탈은 1차엔 그냥 뺀다 (Kick·종료는 3차) | |
 | E6 데디 끊김 | 연결된 방이 Starting / InGame | `CancelStart(ServerFailed, false)` / 1차 임시: 방 Waiting + `RoomUpdate` (3차에 `RaidEnded`) → 그다음 `dedis_.Remove` | |
 | `C2S_JoinRoom` | 방이 Waiting 아님 | | `RoomInGame(12)` |
+| E7 레이드 종료 (1차 임시, 2026-12-06 추가) | 묶인 데디가 InGame에서 `D2S_Status(Idle)` | `ResetStart`, 데디 Idle·`roomId=0` (3차에 `D2S_Result`로 교체) | `RoomUpdate(Waiting)` |
+| 방장 해산 (InGame) | 방 InGame | `ResetStart`로 링크만 끊는다. 데디는 계속 InGame, 이후 보고 state가 그대로 반영 | |
+| 중복 로그인 킥 | 기존 세션이 방에 있음 | `OnDisconnected`를 기다리지 않고 즉시 `LeaveRoom` (같은 캐릭터가 방에 두 번 들어가는 틈 방지) | |
 
-`CancelStart(room, reason, notifyDedi)`: ① notifyDedi이고 데디가 살아 있으면 `S2D_Cancel{matchId}`, 데디 Idle·`roomId=0` ② 방 Waiting, matchId·dediSessionId·acked·tickets 초기화 ③ 멤버 전원 `S2C_StartCancelled{reason}`
+`CancelStart(room, reason, notifyDedi)`: ① notifyDedi이고 데디가 살아 있으면 `S2D_Cancel{matchId}` ② 데디가 이 방에 묶였으면 notifyDedi와 상관없이 Idle·`roomId=0` ③ 방 Waiting, matchId·dediSessionId·acked·tickets 초기화 ④ 멤버 전원 `S2C_StartCancelled{reason}` + `RoomUpdate(Waiting)`
 → 죽은 데디·스스로 거절한 데디에는 보낼 필요가 없다(notifyDedi=false)
+→ E7이 늦은 옛 보고로 잘못 발동하지 않는 이유: 서버가 데디를 InGame으로 바꾸는 건 그 데디의 InGame 보고를 받은 뒤이고, TCP는 순서를 지킨다
 
 Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`RaidEnded`를 받아야 한다).
 

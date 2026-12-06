@@ -1,6 +1,7 @@
 #include <spdlog/spdlog.h>
 #include <asio.hpp>
 #include "PacketDefs.h"
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -715,6 +716,308 @@ void RunDedi()
 	spdlog::info("[dedi] done: {} failed", g_partyFail);
 }
 
+// ===== 1차-b raid: StartRaid → Allocate → Ack → Travel → InGame, 실패 경로 =====
+
+using Packets = std::vector<std::pair<uint16_t, nlohmann::json>>;
+
+// quietMs 동안 아무것도 안 올 때까지 받는다 (순서가 정해지지 않은 푸시 여러 개를 모을 때)
+Packets Drain(Player& p, int quietMs = 300)
+{
+	Packets out;
+	while (auto pkt = RecvWithin(p, quietMs))
+	{
+		out.push_back(std::move(*pkt));
+	}
+	return out;
+}
+
+const nlohmann::json* FindPacket(const Packets& packets, PacketId id)
+{
+	for (const auto& [pid, j] : packets)
+	{
+		if (pid == static_cast<uint16_t>(id))
+		{
+			return &j;
+		}
+	}
+	return nullptr;
+}
+
+// RoomUpdate들 중 마지막 방 state (없으면 -1)
+int LastRoomState(const Packets& packets)
+{
+	int state = -1;
+	for (const auto& [pid, j] : packets)
+	{
+		if (pid == static_cast<uint16_t>(PacketId::S2C_RoomUpdate) && j.contains("room"))
+		{
+			state = j["room"].value("state", -1);
+		}
+	}
+	return state;
+}
+
+int CancelReasonOf(const Packets& packets)
+{
+	const nlohmann::json* j = FindPacket(packets, PacketId::S2C_StartCancelled);
+	return j ? j->value("reason", -1) : -1;
+}
+
+void SendNoReply(Player& p, PacketId id, const nlohmann::json& j)
+{
+	auto packet = MakePacket(id, j.dump());
+	asio::write(p.socket, asio::buffer(packet));
+	spdlog::info("[raid] {} sent id={}", p.name, static_cast<uint16_t>(id)); // 티켓·키가 있을 수 있어 본문은 안 찍는다
+}
+
+bool IsHexTicket(const nlohmann::json& v)
+{
+	if (!v.is_string() || v.get_ref<const std::string&>().size() != 32)
+	{
+		return false;
+	}
+	for (char c : v.get_ref<const std::string&>())
+	{
+		if (!std::isxdigit(static_cast<unsigned char>(c)))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+std::optional<Player> RegisterTestDedi(asio::io_context& io, const std::string& name, const std::string& key)
+{
+	Player d = ConnectDedi(io, name);
+	SendOnly(d, PacketId::D2S_Register, MakeDediRegister(key));
+	auto ack = RecvWithin(d, 2000);
+	if (!ack || ack->first != static_cast<uint16_t>(PacketId::S2D_RegisterAck))
+	{
+		return std::nullopt;
+	}
+	return d;
+}
+
+void DediStatus(Player& d, DediState state, int players = 0)
+{
+	SendOnly(d, PacketId::D2S_Status, { {"state", static_cast<int>(state)}, {"players", players} });
+}
+
+void RunRaid(const std::string& idPrefix, const std::string& pw)
+{
+	auto key = LoadDediKeyForTest("config/local.json");
+	if (!key)
+	{
+		spdlog::error("[raid] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+		++g_partyFail;
+		return;
+	}
+
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+
+	std::vector<std::unique_ptr<Player>> players;
+	for (const char* name : { "A", "B", "C" })
+	{
+		auto p = std::make_unique<Player>(Player{ name, asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		if (!SetupPlayer(*p, idPrefix + name, pw))
+		{
+			spdlog::error("[raid] setup {} failed, stop", name);
+			++g_partyFail;
+			return;
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+	Player& B = *players[1];
+	Player& C = *players[2];
+
+	using enum PacketId;
+
+	nlohmann::json created = Request(A, C2S_CreateRoom, { {"title", "raid test"} }, S2C_CreateRoomResult);
+	if (!IsOk(created))
+	{
+		Check(false, "A create room");
+		return;
+	}
+	const uint64_t roomId = created["room"].value("roomId", uint64_t{ 0 });
+	const uint64_t cidA = created["room"]["members"][0].value("characterId", uint64_t{ 0 });
+	nlohmann::json joinedB = Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	Check(IsOk(joinedB), "B join");
+	uint64_t cidB = 0;
+	if (IsOk(joinedB))
+	{
+		for (const auto& m : joinedB["room"]["members"])
+		{
+			if (m.value("characterId", uint64_t{ 0 }) != cidA)
+			{
+				cidB = m.value("characterId", uint64_t{ 0 });
+			}
+		}
+	}
+	Drain(A);
+
+	// 0) 데디 없음 / 방장 아님
+	ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 23, "start without dedi -> NoServerAvailable");
+	ExpectResult(B, Request(B, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 20, "start by non-host -> NotHost");
+
+	auto dediOpt = RegisterTestDedi(io, "dedi", *key);
+	Check(dediOpt.has_value(), "dedi registered");
+	if (!dediOpt)
+	{
+		return;
+	}
+	Player& d = *dediOpt;
+
+	// 1) 성공 경로: Start → Allocate → Ack → Travel → InGame → (데디 Idle) Waiting
+	{
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "1 start -> Ok");
+		Check(LastRoomState(Drain(B)) == 2, "1 B RoomUpdate state Starting");
+
+		auto alloc = RecvWithin(d, 2000);
+		const bool allocOk = alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate)
+			&& alloc->second.value("matchId", uint64_t{ 0 }) > 0 && alloc->second["players"].size() == 2
+			&& IsHexTicket(alloc->second["players"][0]["ticket"]) && IsHexTicket(alloc->second["players"][1]["ticket"]);
+		Check(allocOk, "1 dedi gets Allocate (2 players, 32-hex tickets)");
+		if (!allocOk)
+		{
+			return;
+		}
+		const uint64_t matchId = alloc->second["matchId"].get<uint64_t>();
+
+		// 시작 중 다른 사람 입장 → RoomInGame
+		ExpectResult(C, Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 12, "1 join starting room -> RoomInGame");
+
+		SendNoReply(d, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
+		const Packets a = Drain(A);
+		const Packets b = Drain(B);
+		const nlohmann::json* ta = FindPacket(a, S2C_TravelToRaid);
+		const nlohmann::json* tb = FindPacket(b, S2C_TravelToRaid);
+		// 각자 받은 티켓이 Allocate에서 "자기 characterId"에 붙은 티켓과 같아야 한다 (서로 바뀌면 실패).
+		auto ticketOf = [&](uint64_t cid) -> nlohmann::json
+			{
+				for (const auto& pl : alloc->second["players"])
+				{
+					if (pl.value("characterId", uint64_t{ 0 }) == cid)
+					{
+						return pl["ticket"];
+					}
+				}
+				return nullptr;
+			};
+		auto travelOk = [&](const nlohmann::json* t, uint64_t cid)
+			{
+				return t && cid != 0 && (*t)["ticket"] == ticketOf(cid)
+					&& t->value("address", std::string{}) == "localhost:7778" && t->value("matchId", uint64_t{ 0 }) == matchId;
+			};
+		Check(travelOk(ta, cidA) && travelOk(tb, cidB) && (*ta)["ticket"] != (*tb)["ticket"],
+			"1 Ack -> A/B Travel with own ticket (matched by characterId), address, matchId");
+
+		DediStatus(d, DediState::InGame, 2);
+		Check(LastRoomState(Drain(A)) == 3 && LastRoomState(Drain(B)) == 3, "1 dedi InGame -> room InGame");
+		ExpectResult(C, Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 12, "1 join in-game room -> RoomInGame");
+
+		DediStatus(d, DediState::Idle, 0);
+		Check(LastRoomState(Drain(A)) == 0 && LastRoomState(Drain(B)) == 0, "1 dedi Idle -> room back to Waiting");
+	}
+
+	// 2) 데디 거절 (ok=false) → ServerFailed, 이어서 늦은 Ack는 무시
+	{
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "2 start again -> Ok");
+		Drain(B);
+		auto alloc = RecvWithin(d, 2000);
+		const uint64_t matchId = alloc ? alloc->second.value("matchId", uint64_t{ 0 }) : 0;
+		Check(matchId > 0, "2 dedi gets Allocate");
+		if (matchId == 0)
+		{
+			return;
+		}
+		SendNoReply(d, D2S_AllocateAck, { {"matchId", matchId}, {"ok", false} });
+		const Packets a = Drain(A);
+		const Packets b = Drain(B);
+		Check(CancelReasonOf(a) == 2 && LastRoomState(a) == 0 && CancelReasonOf(b) == 2 && LastRoomState(b) == 0,
+			"2 Ack ok=false -> StartCancelled(ServerFailed), Waiting");
+
+		SendNoReply(d, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
+		Check(Drain(A).empty() && Drain(B).empty(), "2 late Ack -> ignored (no packets)");
+		DediStatus(d, DediState::Idle);
+		bool gotData = false;
+		// 스스로 거절한 데디에게는 S2D_Cancel도 가면 안 된다 (notifyDedi=false).
+		Check(!ClosedWithin(d, 300, &gotData) && !gotData, "2 dedi still connected, got no Cancel");
+	}
+
+	// 3) 시작 중 멤버 퇴장 → 데디 Cancel, 남은 사람 StartCancelled(MemberLeft)
+	{
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "3 start -> Ok");
+		Drain(B);
+		auto alloc = RecvWithin(d, 2000);
+		const uint64_t matchId = alloc ? alloc->second.value("matchId", uint64_t{ 0 }) : 0;
+
+		SendNoReply(B, C2S_LeaveRoom, nlohmann::json::object());
+		const Packets b = Drain(B);
+		const nlohmann::json* leaveRes = FindPacket(b, S2C_LeaveRoomResult);
+		Check(leaveRes && IsOk(*leaveRes) && CancelReasonOf(b) == 1, "3 B leave -> StartCancelled(MemberLeft) + LeaveRoomResult(Ok)");
+		auto cancel = RecvWithin(d, 1000);
+		Check(cancel && cancel->first == static_cast<uint16_t>(S2D_Cancel) && cancel->second.value("matchId", uint64_t{ 0 }) == matchId,
+			"3 dedi gets S2D_Cancel(matchId)");
+		const Packets a = Drain(A);
+		Check(CancelReasonOf(a) == 1 && LastRoomState(a) == 0, "3 A gets StartCancelled(MemberLeft), Waiting");
+
+		DediStatus(d, DediState::Idle);
+		Check(IsOk(Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult)), "3 B rejoins waiting room");
+		Drain(A);
+	}
+
+	// 4) Ack 5초 초과 → 데디 끊김 → StartCancelled(ServerFailed)
+	{
+		DediStatus(d, DediState::Idle);
+		const auto start = std::chrono::steady_clock::now(); // 서버 startedAt과 같은 기준 (StartRaid 직전)
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "4 start -> Ok");
+		auto alloc = RecvWithin(d, 2000);
+		Check(alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate), "4 dedi gets Allocate (will not Ack)");
+		// 하트비트(6초)는 유지해서, 끊기는 이유가 Ack 초과(5초)뿐이게 한다.
+		bool kicked = false;
+		for (int i = 0; i < 5 && !kicked; ++i)
+		{
+			DediStatus(d, DediState::Idle);
+			kicked = ClosedWithin(d, 1500);
+		}
+		const double sec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count() / 1000.0;
+		Check(kicked && sec >= 4.5 && sec < 6.5, "4 no Ack (heartbeat kept) -> dedi kicked after " + std::to_string(sec) + "s");
+		const Packets a = Drain(A, 500);
+		Check(CancelReasonOf(a) == 2 && LastRoomState(a) == 0 && CancelReasonOf(Drain(B)) == 2, "4 -> StartCancelled(ServerFailed), Waiting");
+	}
+
+	// 5) 레이드 중 데디 끊김 → 방 Waiting 복귀 (1차 임시)
+	{
+		auto d2Opt = RegisterTestDedi(io, "dedi2", *key);
+		Check(d2Opt.has_value(), "5 dedi2 registered");
+		if (!d2Opt)
+		{
+			return;
+		}
+		Player& d2 = *d2Opt;
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "5 start -> Ok");
+		Drain(B);
+		auto alloc = RecvWithin(d2, 2000);
+		const uint64_t matchId = alloc ? alloc->second.value("matchId", uint64_t{ 0 }) : 0;
+		SendNoReply(d2, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
+		DediStatus(d2, DediState::InGame, 2);
+		Check(LastRoomState(Drain(A)) == 3 && LastRoomState(Drain(B)) == 3, "5 room InGame before dedi loss");
+
+		d2.socket.close();
+		const Packets a = Drain(A, 500);
+		const Packets b = Drain(B);
+		Check(LastRoomState(a) == 0 && CancelReasonOf(a) == -1 && LastRoomState(b) == 0,
+			"5 dedi lost in game -> room Waiting (no StartCancelled)");
+		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 23, "5 start after dedi gone -> NoServerAvailable");
+	}
+
+	spdlog::info("[raid] done: {} failed (arrival 70s timeout not covered)", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -729,6 +1032,7 @@ int main(int argc, char* argv[])
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
+	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
 	int clientNo = argc > 1 ? std::stoi(argv[1]) : 0;
 	std::string mode = argc > 2 ? argv[2] : "normal";
@@ -823,6 +1127,17 @@ int main(int argc, char* argv[])
 			RunParty(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "raid")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> raid <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // raid는 플레이어 3 + 데디 연결을 따로 만든다
+			RunRaid(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "dedi")
 		{
 			socket.close(); // dedi는 자기 연결을 따로 만든다
@@ -831,7 +1146,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|raid|dedi)", mode);
 			return 1;
 		}
 

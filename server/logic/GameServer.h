@@ -46,13 +46,20 @@ private:
 
 	void HandleDediAllocateAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 
-	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게는 아무것 보내지 않는다.
+	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게 따로 응답하지 않는다 (시작 중이면 CancelStart의 StartCancelled는 본인도 받는다).
 	void LeaveRoom(PlayerSession& playerSession);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
 
 	// 방,데디를 시작 상태로 묶는다. 두 링크(room.dediSessionId, dedi.roomId)는 여기와 ResetStart에서만 바꾼다.
 	void BeginStart(Room& room, DediInfo& dedi);
+	// 링크를 끊고 방을 Waiting으로. 데디 state는 건드리지 않는다 (호출하는 쪽이 정한다).
+	void ResetStart(Room& room);
+	// 시작 처리 취소 (Starting에서만). notifyDedi는 S2D_Cancel 전송만 정하고, 데디가 살아 있으면 Idle·링크 해제는 항상.
+	// 멤버 전원에게 StartCancelled + RoomUpdate(Waiting).
+	void CancelStart(Room& room, CancelReason reason, bool notifyDedi);
+	// 데디에 묶인 방 정리 (데디 끊김 E6). Starting이면 취소, InGame이면 1차 임시로 Waiting 복귀.
+	void ReleaseDediRoom(DediInfo& dedi);
 
 private:
 	IAccountStore& store_;

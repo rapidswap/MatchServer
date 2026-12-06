@@ -24,15 +24,3 @@ void DediManager::Remove(uint64_t sessionId)
 {
 	dedis_.erase(sessionId);
 }
-
-DediInfo* DediManager::FindIdle()
-{
-	for (auto& [id, dedi] : dedis_)
-	{
-		if (dedi.state == DediState::Idle && dedi.roomId == 0)
-		{
-			return &dedi;
-		}
-	}
-	return nullptr;
-}
