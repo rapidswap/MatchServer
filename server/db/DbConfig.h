@@ -21,7 +21,7 @@ std::optional<DbConfig> LoadDbConfig(const std::string& path);
 struct GameConfig
 {
 	std::optional<std::string> dediKey;	// "dedi"."key". 없으면 데디 등록 전부 거절. 값은 로그에 찍지 않는다.
-	uint32_t minMembersToStart = 4;		// "raid"."minMembersToStart" (1~4). 개발 중엔 1
+	uint32_t minMembersToStart = 2;		// "raid"."minMembersToStart" (1~4). 개발 중엔 1
 };
 
 GameConfig LoadGameConfig(const std::string& path);
