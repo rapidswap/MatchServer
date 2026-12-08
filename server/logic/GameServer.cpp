@@ -147,6 +147,26 @@ namespace
 		sodium_bin2hex(hex, sizeof(hex), bytes, sizeof(bytes));
 		return hex;
 	}
+
+	bool ParseDediRole(const std::string& str, DediRole& out)
+	{
+		if (str == "raid")
+		{
+			out = DediRole::Raid;
+			return true;
+		}
+		if (str == "town")
+		{
+			out = DediRole::Town;
+			return true;
+		}
+		return false;
+	}
+
+	const char* ToString(DediRole role)
+	{
+		return role == DediRole::Town ? "town" : "raid";
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -878,8 +898,10 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 	DediInfo info;
 	info.sessionId = session->Id();
 	uint64_t port = 0;
+	std::string roleStr;
 
 	if (!GetString(req, "instanceId", 64, info.instanceId)
+		|| !GetString(req,"role",8,roleStr) || !ParseDediRole(roleStr,info.role)
 		|| !GetString(req, "ip", 64, info.ip)
 		|| !GetString(req, "build", 64, info.build)
 		|| !GetUInt(req, "port", 65535, port) || port == 0)
@@ -896,7 +918,7 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 	playerSession.state = LoginState::Dedi;
 	const DediInfo& added = dedis_.Add(std::move(info));
 
-	spdlog::info("[Dedi] session {} registered serverId={} port={} build={}", session->Id(), added.serverId, added.port, added.build);
+	spdlog::info("[Dedi] session {} registered serverId={} role={} port={} build={}", session->Id(), added.serverId, ToString(added.role), added.port, added.build);
 	SendJson(*session, PacketId::S2D_RegisterAck, { {"serverId",added.serverId} });
 }
 

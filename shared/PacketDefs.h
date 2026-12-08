@@ -64,18 +64,29 @@ enum class PacketId : uint16_t
 	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
 	// 57: S2C_RaidEnded (3차)
 
+	S2C_TravelToTown			= 60, // {"adress":"ip:port","ticket":"...")
+	S2C_TownEnterFailed			= 61, // {"reason":1} -> 1 NoServer, 2 ServerFailed, 3 TimeOut
+	C2S_TownEnterFailed			= 62,
+	C2S_LeaveRaid				= 63,
+
+
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId":"guid","ip":"...","port":7777,"build":"...","key":"..."}
 	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
 	D2S_Status					= 101, // {"state":0,"players":0}  2초마다 (하트비트 겸용). 6초 동안 없으면 끊는다.
-	D2S_Result					= 102,
+	D2S_Result					= 102, // {"matchId":1,"result":0}
 	D2S_AllocateAck				= 103, // {"matchId":1,"ok":true}  Allocate를 받고 티켓을 저장한 뒤
+	D2S_ExpectAck				= 104, // {"characterId":1,"ok":true}
+	D2S_PlayerJoined			= 105, // {"characterId":1}
+	D2S_PlayerLeft				= 106, // {"characterId":1}
 
 	// 200 ~ 299: 서버 -> 데디.
 	S2D_RegisterAck				= 200, // {"serverId":1}
 	S2D_Allocate				= 201, // {"matchId":1,"expireSec":30,"players":[{"characterId":1,"ticket":"...","name":"...","classId":1}]}
-	// 202: S2D_Kick (3차)
+	S2D_Kick					= 202, // {"characterId":1,"reason":1}
 	S2D_Cancel					= 203, // {"matchId":1}  시작 처리 중 취소 → 티켓 폐기, Idle로
+	S2D_ExpectPlayer			= 204, // {"ticket","characterId", "accountId", "classId", "name", "expireSec":30}
+
 };
 
 enum class AuthResult : uint8_t
@@ -132,4 +143,24 @@ enum class CancelReason : uint8_t
 	MemberLeft				= 1, // 시작 중 멤버 이탈·끊김.
 	ServerFailed			= 2, // 데디 거절·Ack 초과·데디 끊김.
 	PlayersMissing			= 3, // 70초 안에 전원 도착 안함.
+};
+
+// 데디 역할. D2S_Register의 "role" 문자열을 서버 안에서는 이걸로 들고 있는다.
+enum class DediRole :uint8_t
+{
+	Raid					= 0, // 매치 단위 할당 (allocate).
+	Town					= 1, // 상시 실행, 플레이어 단위 입장(ExpectPlayer)
+};
+
+enum class TownEnterFailReason : uint8_t
+{
+	NoServer				= 1, // 등록된 마을 데디 없음.
+	ServerFailed			= 2, // 거절,Ack 5초 초과,데디 끊김.
+	TimeOut					= 3, // 티켓 받고 30초안에 도착 안 함.
+};
+
+enum class KickReason : uint8_t
+{
+	DuplicateLogin			= 1, // 같은 계정이 다른 곳에서 로그인.
+	Disconnected			= 2, // MatchServer TCP가 끊김.
 };
