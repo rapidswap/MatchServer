@@ -72,7 +72,7 @@ private:
 	void SendToTown(PlayerSession& playerSession);
 	// 마을 입장 실패: 위치를 None으로 되돌리고 클라에 TownEnterFailed.
 	void FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason);
-	// 이 마을 데디로 가능 중이거나 그 안에 있는 캐릭터의 세션. 없으면 nullptr.
+	// 이 마을 데디로 가는 중이거나 그 안에 있는 캐릭터의 세션. 없으면 nullptr.
 	PlayerSession* FindTownPlayer(uint64_t dediSessionId, uint64_t characterId);
 	// 마을 데디가 아니면 끊고 nullptr(데디가 엉뚱한 패킷을 보냄).
 	DediInfo* FindTownDedi(const std::shared_ptr<ISession>& session, PlayerSession& playerSession);

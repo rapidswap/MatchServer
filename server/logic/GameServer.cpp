@@ -1267,7 +1267,7 @@ void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, 
 	uint64_t characterId = 0;
 	if (!GetUInt(req, "characterId", UINT64_MAX, characterId) || characterId == 0)
 	{
-		spdlog::warn("[Town] serverId={} badf player left, disconnect", dedi->serverId);
+		spdlog::warn("[Town] serverId={} bad player left, disconnect", dedi->serverId);
 		DisconnectSession(playerSession);
 		return;
 	}
@@ -1483,7 +1483,7 @@ void GameServer::SendToTown(PlayerSession& playerSession)
 
 void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason)
 {
-	spdlog::info("[Town] session {} character {} twon enter failed reason={}", playerSession.session->Id(), playerSession.character.characterId, static_cast<int>(reason));
+	spdlog::info("[Town] session {} character {} town enter failed reason={}", playerSession.session->Id(), playerSession.character.characterId, static_cast<int>(reason));
 	ClearTown(playerSession);
 	if (!playerSession.disconnecting)
 	{

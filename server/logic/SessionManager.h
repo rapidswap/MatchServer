@@ -19,7 +19,7 @@ enum class LoginState :uint8_t
 	Dedi,		// 데디 서버로 등록함. D2S_ 패킷만 허용, 로그인 타임아웃 제외.
 };
 
-// 플레이어가 어느 게임 서버(데디)에 있나. LoginState(로그인 단게)와 따로 본다.
+// 플레이어가 어느 게임 서버(데디)에 있나. LoginState(로그인 단계)와 따로 본다.
 enum class PlayerLocation : uint8_t
 {
 	None,			// 캐릭터 선택 화면 (어느 데디에도 없음).	
@@ -45,7 +45,7 @@ struct PlayerSession
 	std::chrono::steady_clock::time_point connectedAt;		// 로그인 타임아웃 기준 (Add에서 기록)
 	bool disconnecting = false;								// Disconnect 호출 후 OnDisconnected 전까지 후속 패킷 차단.
 	PlayerLocation location = PlayerLocation::None;			
-	uint64_t townDediSessionId = 0;							// TownPending, InTwon일 때의 마을 데디, 0이면 없음.
+	uint64_t townDediSessionId = 0;							// TownPending, InTown일 때의 마을 데디, 0이면 없음.
 	bool townAcked = false;									// 마을 데디가 티켓 저장을 확인함 (TravelToTown 보냄).
 	std::chrono::steady_clock::time_point townSentAt;		// ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToTown 보낸 시각.
 	std::string townTicket;									// Ack 전까지만 보관, TravelToTown에 실어 보내고 지운다.
