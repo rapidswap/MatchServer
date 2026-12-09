@@ -448,7 +448,7 @@ void ExpectResult(Player& p, const nlohmann::json& resp, int expected, const std
 }
 
 // 가입(이미 있으면 IdTaken이어도 계속) → 로그인 → 월드 1 → 첫 캐릭터 선택
-bool SetupPlayer(Player& p, const std::string& id, const std::string& pw)
+bool SetupPlayer(Player& p, const std::string& id, const std::string& pw, uint64_t* outCharacterId = nullptr)
 {
 	Request(p, PacketId::C2S_Register, { {"id", id}, {"password", pw} }, PacketId::S2C_RegisterResult);
 	if (!IsOk(Request(p, PacketId::C2S_Login, { {"id", id}, {"password", pw} }, PacketId::S2C_LoginResult)))
@@ -466,6 +466,10 @@ bool SetupPlayer(Player& p, const std::string& id, const std::string& pw)
 		return false;
 	}
 	const uint64_t characterId = list["characters"][0].value("characterId", uint64_t{ 0 });
+	if (outCharacterId)
+	{
+		*outCharacterId = characterId;
+	}
 	return IsOk(Request(p, PacketId::C2S_SelectCharacter, { {"characterId", characterId} }, PacketId::S2C_SelectCharacterResult));
 }
 
@@ -631,9 +635,9 @@ Player ConnectDedi(asio::io_context& io, const std::string& name)
 }
 
 // ip는 숫자 대신 localhost (공개 레포에 IP를 남기지 않는다. 서버는 형식을 검사하지 않음)
-nlohmann::json MakeDediRegister(const std::string& key)
+nlohmann::json MakeDediRegister(const std::string& key, const std::string& role = "raid")
 {
-	return { {"instanceId", "dummy-dedi"}, {"role", "raid"}, {"ip", "localhost"}, {"port", 7778}, {"build", "dev"}, {"key", key} };
+	return { {"instanceId", "dummy-dedi"}, {"role", role}, {"ip", "localhost"}, {"port", 7778}, {"build", "dev"}, {"key", key} };
 }
 
 // 응답을 기다리지 않고 보내기만 (Status는 응답이 없고, 거절은 응답 대신 끊김)
@@ -786,10 +790,10 @@ bool IsHexTicket(const nlohmann::json& v)
 	return true;
 }
 
-std::optional<Player> RegisterTestDedi(asio::io_context& io, const std::string& name, const std::string& key)
+std::optional<Player> RegisterTestDedi(asio::io_context& io, const std::string& name, const std::string& key, const std::string& role = "raid")
 {
 	Player d = ConnectDedi(io, name);
-	SendOnly(d, PacketId::D2S_Register, MakeDediRegister(key));
+	SendOnly(d, PacketId::D2S_Register, MakeDediRegister(key, role));
 	auto ack = RecvWithin(d, 2000);
 	if (!ack || ack->first != static_cast<uint16_t>(PacketId::S2D_RegisterAck))
 	{
@@ -1018,6 +1022,231 @@ void RunRaid(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[raid] done: {} failed (arrival 70s timeout not covered)", g_partyFail);
 }
 
+// ===== 2차 town: EnterTown → ExpectPlayer → ExpectAck → TravelToTown, 실패 경로 =====
+
+// RecvWithin과 같지만 본문을 찍지 않는다 (티켓이 들어 있다)
+std::optional<std::pair<uint16_t, nlohmann::json>> RecvQuiet(Player& p, int ms)
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+	while (p.socket.available() < kHeaderSize)
+	{
+		if (std::chrono::steady_clock::now() >= deadline)
+		{
+			return std::nullopt;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+
+	auto [id, body] = RecvPacket(p.socket);
+	spdlog::info("[town] {} recv id={}", p.name, id);
+	return std::make_pair(id, nlohmann::json::parse(body.begin(), body.end(), nullptr, false));
+}
+
+// 마을 입장 결과: TravelToTown이면 0 (outTravel에 본문), TownEnterFailed면 reason, 그 밖이나 안 오면 -1
+int TownResultOf(Player& p, nlohmann::json* outTravel = nullptr)
+{
+	auto pkt = RecvQuiet(p, 2000);
+	if (!pkt || pkt->second.is_discarded())
+	{
+		return -1;
+	}
+	if (pkt->first == static_cast<uint16_t>(PacketId::S2C_TravelToTown))
+	{
+		if (outTravel)
+		{
+			*outTravel = pkt->second;
+		}
+		return 0;
+	}
+	if (pkt->first == static_cast<uint16_t>(PacketId::S2C_TownEnterFailed))
+	{
+		return pkt->second.value("reason", -1);
+	}
+	return -1;
+}
+
+// 데디가 S2D_ExpectPlayer를 받았으면 본문, 아니면 nullopt
+std::optional<nlohmann::json> RecvExpectPlayer(Player& dedi)
+{
+	auto pkt = RecvQuiet(dedi, 2000);
+	if (!pkt || pkt->first != static_cast<uint16_t>(PacketId::S2D_ExpectPlayer) || pkt->second.is_discarded())
+	{
+		return std::nullopt;
+	}
+	return pkt->second;
+}
+
+void EnterTown(Player& p)
+{
+	SendNoReply(p, PacketId::C2S_EnterTown, nlohmann::json::object());
+}
+
+void TownAck(Player& dedi, uint64_t characterId, bool ok)
+{
+	SendOnly(dedi, PacketId::D2S_ExpectAck, { {"characterId", characterId}, {"ok", ok} });
+}
+
+void RunTown(const std::string& idPrefix, const std::string& pw)
+{
+	auto key = LoadDediKeyForTest("config/local.json");
+	if (!key)
+	{
+		spdlog::error("[town] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+		++g_partyFail;
+		return;
+	}
+
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+
+	// 마을 입장은 방 밖에서만 된다. 그래서 방은 만들지 않고, 선택한 캐릭터 ID를 직접 받아 둔다.
+	std::vector<std::unique_ptr<Player>> players;
+	uint64_t cids[3] = {};
+	const char* names[] = { "A", "B", "C" };
+	for (int i = 0; i < 3; ++i)
+	{
+		auto p = std::make_unique<Player>(Player{ names[i], asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		if (!SetupPlayer(*p, idPrefix + names[i], pw, &cids[i]))
+		{
+			spdlog::error("[town] setup {} failed, stop", names[i]);
+			++g_partyFail;
+			return;
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+	Player& B = *players[1];
+	Player& C = *players[2];
+
+	using enum PacketId;
+
+	// 1) 마을 데디 없음
+	EnterTown(A);
+	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::NoServer), "1 no dedi -> NoServer");
+
+	// 2) raid 데디만 있음 → FindTown은 town만 고른다
+	{
+		auto raidDedi = RegisterTestDedi(io, "raidDedi", *key, "raid");
+		Check(raidDedi.has_value(), "2 raid dedi registered");
+		EnterTown(A);
+		Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::NoServer), "2 raid-only -> NoServer");
+	} // 여기서 raid 데디 연결을 닫는다
+
+	// 3) town 데디 등록
+	auto townOpt = RegisterTestDedi(io, "town", *key, "town");
+	Check(townOpt.has_value(), "3 town dedi registered");
+	if (!townOpt)
+	{
+		return;
+	}
+	Player& T = *townOpt;
+	DediStatus(T, DediState::Idle);
+
+	// 4) A 입장 요청 → 데디가 먼저 ExpectPlayer를 받는다
+	EnterTown(A);
+	std::string ticketA;
+	{
+		auto expect = RecvExpectPlayer(T);
+		bool ok = expect.has_value();
+		if (ok)
+		{
+			const nlohmann::json& e = *expect;
+			ok = IsHexTicket(e.value("ticket", nlohmann::json()))
+				&& e.value("characterId", uint64_t{ 0 }) == cids[0]
+				&& e.value("accountId", uint64_t{ 0 }) != 0
+				&& e.contains("classId") && e["classId"].is_number()
+				&& e.contains("name") && e["name"].is_string() && !e["name"].get_ref<const std::string&>().empty()
+				&& e.value("expireSec", 0) == 30;
+			if (ok)
+			{
+				ticketA = e["ticket"].get<std::string>();
+			}
+		}
+		Check(ok, "4 town dedi gets ExpectPlayer (32-hex ticket, characterId, accountId, classId, name, expireSec 30)");
+	}
+
+	// 5) Ack 전에 다시 요청 → InvalidRequest, 데디에는 두 번째 ExpectPlayer가 오지 않는다
+	EnterTown(A);
+	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::InvalidRequest), "5 enter again while pending -> InvalidRequest");
+	ExpectNothing(T, "5 no second ExpectPlayer");
+
+	// 6) Ack ok → A가 같은 티켓으로 TravelToTown
+	TownAck(T, cids[0], true);
+	{
+		nlohmann::json travel;
+		const bool ok = TownResultOf(A, &travel) == 0
+			&& travel.value("ticket", std::string()) == ticketA
+			&& !travel.value("address", std::string()).empty();
+		Check(ok, "6 Ack ok -> A TravelToTown with same ticket and address");
+	}
+
+	// 7) 이동 중에는 캐릭터를 다시 고를 수 없다
+	{
+		const int got = ResultOf(Request(A, C2S_SelectCharacter, { {"characterId", cids[0]} }, S2C_SelectCharacterResult));
+		Check(got > 0, "7 select character while TownPending -> rejected (got " + std::to_string(got) + ")");
+	}
+
+	// 8) Joined → Left 뒤에는 위치가 None이라 다시 들어갈 수 있다 (새 티켓)
+	DediStatus(T, DediState::Idle, 1);
+	SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[0]} });
+	SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[0]} });
+	ExpectNothing(A, "8 A gets nothing on Joined/Left");
+	EnterTown(A);
+	{
+		auto expect = RecvExpectPlayer(T);
+		Check(expect && expect->value("characterId", uint64_t{ 0 }) == cids[0] && expect->value("ticket", std::string()) != ticketA,
+			"8 after Left -> A can enter again with a new ticket");
+		TownAck(T, cids[0], true);
+		Check(TownResultOf(A) == 0, "8 A TravelToTown again");
+	}
+
+	// 9) 데디가 거절 → ServerFailed
+	DediStatus(T, DediState::Idle, 0);
+	EnterTown(B);
+	Check(RecvExpectPlayer(T).has_value(), "9 dedi gets ExpectPlayer for B");
+	TownAck(T, cids[1], false);
+	Check(TownResultOf(B) == static_cast<int>(TownEnterFailReason::ServerFailed), "9 Ack ok=false -> B ServerFailed");
+
+	// 10) 클라가 이동 실패를 보고하면 위치가 풀려 다시 요청할 수 있다
+	EnterTown(B);
+	Check(RecvExpectPlayer(T).has_value(), "10 dedi gets ExpectPlayer for B");
+	TownAck(T, cids[1], true);
+	Check(TownResultOf(B) == 0, "10 B TravelToTown");
+	SendNoReply(B, C2S_TownEnterFailed, nlohmann::json::object());
+	ExpectNothing(B, "10 no reply to TownEnterFailed");
+	EnterTown(B);
+	Check(RecvExpectPlayer(T).has_value(), "10 after travel failure report -> B can enter again");
+	TownAck(T, cids[1], true);
+	Check(TownResultOf(B) == 0, "10 B TravelToTown again");
+
+	// 11) Ack를 안 보내면 (하트비트는 유지) 5초 뒤 데디가 끊기고, 이동 중이던 플레이어 전원 ServerFailed
+	DediStatus(T, DediState::Idle, 0);
+	EnterTown(C);
+	Check(RecvExpectPlayer(T).has_value(), "11 dedi gets ExpectPlayer for C (will not Ack)");
+	{
+		const auto start = std::chrono::steady_clock::now();
+		bool closed = false;
+		for (int i = 0; i < 6 && !closed; ++i) // 1.5초씩 최대 9초, 그 사이 Status를 보내 하트비트 끊김과 구분한다
+		{
+			DediStatus(T, DediState::Idle, 0);
+			closed = ClosedWithin(T, 1500);
+		}
+		const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		Check(closed && sec < 6.5, "11 no Ack (heartbeat kept) -> town dedi kicked after " + std::to_string(sec) + "s");
+	}
+	Check(TownResultOf(C) == static_cast<int>(TownEnterFailReason::ServerFailed), "11 C -> ServerFailed");
+	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::ServerFailed), "11 A (pending at that dedi) -> ServerFailed");
+	Check(TownResultOf(B) == static_cast<int>(TownEnterFailReason::ServerFailed), "11 B (pending at that dedi) -> ServerFailed");
+
+	// 12) 마을 데디가 없어진 뒤
+	EnterTown(B);
+	Check(TownResultOf(B) == static_cast<int>(TownEnterFailReason::NoServer), "12 after town dedi gone -> NoServer");
+
+	spdlog::info("[town] done: {} failed (arrival 35s timeout not covered)", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -1136,6 +1365,17 @@ int main(int argc, char* argv[])
 			}
 			socket.close(); // raid는 플레이어 3 + 데디 연결을 따로 만든다
 			RunRaid(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
+		else if (mode == "town")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> town <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // town은 플레이어 3 + 데디 연결을 따로 만든다
+			RunTown(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
 		else if (mode == "dedi")
