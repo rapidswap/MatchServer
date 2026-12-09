@@ -53,7 +53,7 @@ CREATE TABLE accounts (
 
 데디 서버가 TCP 서버에 클라이언트처럼 접속해 연결을 유지한다.
 
-1. 데디 서버 시작 -> `D2S_Register` (serverId, ip, port, build)
+1. 데디 서버 시작 -> `D2S_Register` (instanceId, role, ip, port, build, key). role은 `raid`/`town` (4-2)
 2. 2초마다 `D2S_Status` (Idle/InGame, 인원). 하트비트 겸용, 6초 이상 없으면 죽은 서버로 제거
 3. 매칭 성사 -> TCP 서버가 빈 서버를 골라 `S2D_Allocate` (matchId, 플레이어별 1회용 티켓)를 데디 서버에 **먼저** 전달
 4. 동시에 클라에게 `서버 주소 + 본인 티켓` 전달 -> 클라가 `ClientTravel("IP:Port?Ticket=xxx")`
@@ -238,12 +238,66 @@ Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`R
 
 **구현 파트**: A 데이터·설정·enum → B E1 → C E2·E3 → D `CancelStart`·E4~E6·Join 거절 → E dummy_client `raid` 모드 (성공, Ack 거절, Ack 초과, 멤버 이탈, 데디 끊김, 늦은 Ack 무시)
 
+### 4-2. 마을 입장 설계 (2026-12-08 확정, MatchServer 구현 `ad9a075`)
+
+캐릭터 선택 → 클라가 마을 입장 요청 → 서버가 마을 데디에 플레이어를 미리 알림 → 데디 수락 → 클라 이동 → 데디 PreLogin 티켓 검사.
+레이드(4-1)와 같은 "티켓을 데디에 먼저 보낸다" 방식이고, 단위가 방이 아니라 플레이어 한 명이다.
+
+#### 결정
+- 데디 역할: `D2S_Register`에 `"role":"raid"|"town"` 필수. 없거나 모르는 값이면 등록 거절 후 끊는다
+  → 같은 실행 파일을 맵과 `-DediRole`만 바꿔 띄운다. 역할을 추측(맵 이름 등)하지 않고 명시해야 실수가 로그에 드러난다
+- 데디 선택: 레이드 할당(`FindIdle`)은 raid 데디만, 마을은 `FindTown`으로 인원이 가장 적은 town 데디
+- 첫 마을 입장은 클라가 요청한다(`C2S_EnterTown`). 캐릭터 선택 직후 서버가 먼저 보내지 않는다
+  → 요청-응답 순서를 지켜야 기존 클라·더미 테스트의 "다음 패킷이 응답" 가정이 깨지지 않는다
+- 데디에 보내는 정보: `{ticket, characterId, accountId, classId, name, expireSec}`. 클라 URL에는 티켓과 Cid만
+  → 이름·직업은 클라가 보낸 값을 믿지 않는다. 데디는 티켓으로 미리 받은 값을 찾는다
+- 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid)을 로그인 상태와 따로 둔다. None이 아니면 캐릭터 재선택·재입장 요청을 거절
+- 실패 시 클라는 캐릭터 선택 화면에 머문다. MatchServer TCP가 끊긴 경우만 로그인 화면으로
+
+#### 시퀀스 (성공 경로)
+```mermaid
+sequenceDiagram
+    participant C as 클라
+    participant M as MatchServer
+    participant T as 마을 데디
+    C->>M: C2S_EnterTown (64, 본문 없음)
+    M->>T: S2D_ExpectPlayer (204) {ticket, characterId, accountId, classId, name, expireSec}
+    T->>M: D2S_ExpectAck (104) {characterId, ok}
+    M->>C: S2C_TravelToTown (60) {address, ticket}
+    C->>T: ClientTravel address?Ticket=..?Cid=..
+    T->>M: D2S_PlayerJoined (105) {characterId}
+    T->>M: D2S_PlayerLeft (106) {characterId}
+```
+
+#### 시간 제한과 실패
+| 상황 | 처리 | 클라 |
+|---|---|---|
+| 마을 데디 없음 | | `S2C_TownEnterFailed{1 NoServer}` |
+| 캐릭터 미선택·방 안·이미 이동 중 | | `{4 InvalidRequest}` |
+| 데디 `ok:false` | 위치 None으로 | `{2 ServerFailed}` |
+| Ack 5초 초과 | 그 마을 데디 연결을 끊는다 | `{2 ServerFailed}` |
+| 마을 데디 끊김 | 그 데디로 가던 플레이어 전부 실패 처리 | `{2 ServerFailed}` |
+| Ack 뒤 35초(`kTicketExpireSec` 30 + 5) 안에 `PlayerJoined` 없음 | 위치 None으로 | `{3 TimeOut}` |
+| 클라 `ClientTravel` 실패 | 클라가 `C2S_TownEnterFailed`(62) | 위치 None으로 |
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | 패킷·enum, 데디 role 등록, `FindTown` | 완료 `01bc64d` |
+| 2 | 위치 상태, `SendToTown`, ExpectAck, 타임아웃, Joined/Left | 완료 `ad9a075` (dummy_client `town` 모드는 아직) |
+| 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 Cid 중복 시 기존 접속 킥) | 예정 |
+| 4 | 언리얼 클라 이동·실패 처리 | 예정 |
+| 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 예정 |
+| 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
+
+배포 주의: role을 보내지 않는 옛 데디 빌드는 `01bc64d` 이후 MatchServer에 등록할 수 없다. 서버 PC의 MatchServer와 데디 빌드는 함께 교체한다.
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
-- D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_PlayerLeft=104 (103·104는 4-1 설계, 미구현)
-- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203 (202·203은 4-1 설계, 미구현)
+- D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106 (102는 미구현)
+- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 미구현)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`
@@ -251,7 +305,8 @@ Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`R
   - 22~23: 캐릭터 선택 `C2S_SelectCharacter`/`S2C_SelectCharacterResult` (5-A)
   - 30~33: 월드 목록·선택 (3-D)
   - 40~49: 방 목록·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
-  - 50~57: 레이드 시작 (6단계, 4-1 설계, 미구현)
+  - 50~57: 레이드 시작 (6단계, 4-1)
+  - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
 
 ## 6. 구현 순서
 
