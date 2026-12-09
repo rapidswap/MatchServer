@@ -633,7 +633,7 @@ Player ConnectDedi(asio::io_context& io, const std::string& name)
 // ip는 숫자 대신 localhost (공개 레포에 IP를 남기지 않는다. 서버는 형식을 검사하지 않음)
 nlohmann::json MakeDediRegister(const std::string& key)
 {
-	return { {"instanceId", "dummy-dedi"}, {"ip", "localhost"}, {"port", 7778}, {"build", "dev"}, {"key", key} };
+	return { {"instanceId", "dummy-dedi"}, {"role", "raid"}, {"ip", "localhost"}, {"port", 7778}, {"build", "dev"}, {"key", key} };
 }
 
 // 응답을 기다리지 않고 보내기만 (Status는 응답이 없고, 거절은 응답 대신 끊김)

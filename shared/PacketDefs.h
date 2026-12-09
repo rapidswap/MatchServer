@@ -64,11 +64,11 @@ enum class PacketId : uint16_t
 	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
 	// 57: S2C_RaidEnded (3차)
 
-	S2C_TravelToTown			= 60, // {"adress":"ip:port","ticket":"...")
+	S2C_TravelToTown			= 60, // {"address":"ip:port","ticket":"...")
 	S2C_TownEnterFailed			= 61, // {"reason":1} -> 1 NoServer, 2 ServerFailed, 3 TimeOut
 	C2S_TownEnterFailed			= 62,
 	C2S_LeaveRaid				= 63,
-
+	C2S_EnterTown				= 64, //  캐릭터 선택 후 마을 입장 요청 -> TravelToTown 또는 TownEnterFailed.	
 
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId":"guid","ip":"...","port":7777,"build":"...","key":"..."}
@@ -157,6 +157,7 @@ enum class TownEnterFailReason : uint8_t
 	NoServer				= 1, // 등록된 마을 데디 없음.
 	ServerFailed			= 2, // 거절,Ack 5초 초과,데디 끊김.
 	TimeOut					= 3, // 티켓 받고 30초안에 도착 안 함.
+	InvalidRequest			= 4, // 캐릭터 미선택, 방 안, 이미 이동 중.
 };
 
 enum class KickReason : uint8_t

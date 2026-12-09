@@ -167,6 +167,15 @@ namespace
 	{
 		return role == DediRole::Town ? "town" : "raid";
 	}
+
+	// 마을 관련 필드를 비운다(응답은 보내지 않는다.)
+	void ClearTown(PlayerSession& playerSession)
+	{
+		playerSession.location = PlayerLocation::None;
+		playerSession.townDediSessionId = 0;
+		playerSession.townAcked = false;
+		playerSession.townTicket.clear();
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -298,6 +307,18 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_EnterTown:
+	{
+		HandleEnterTown(session);
+		break;
+	}
+
+	case PacketId::C2S_TownEnterFailed:
+	{
+		HandleTownEnterFailed(session);
+		break;
+	}
+
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
 		break;
@@ -313,9 +334,16 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 
 	if (DediInfo* dedi = dedis_.Find(session->Id()))
 	{
-		spdlog::info("[Dedi] serverId={} removed", dedi->serverId);
+		spdlog::info("[Dedi] serverId={} role={} removed", dedi->serverId,ToString(dedi->role));
 
-		ReleaseDediRoom(*dedi); // 방을 먼저 정리해야 링크가 남지 않는다.
+		if (dedi->role == DediRole::Town)
+		{
+			ReleaseTownPlayers(session->Id());
+		}
+		else
+		{
+			ReleaseDediRoom(*dedi); // 방을 먼저 정리해야 링크가 남지 않는다.
+		}
 		dedis_.Remove(session->Id());
 	}
 
@@ -403,6 +431,45 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 		{
 			spdlog::warn("[Raid] room {} matchId={} players missing (arrival timeout)", room->roomId, room->matchId);
 			CancelStart(*room, CancelReason::PlayersMissing, true);
+		}
+	}
+
+	// 마을 입장 타임아웃. Ack 5초 초과 -> 멈춘 데디로 보고 끊는다. (정리는 OnDisconnected->ReleaseTownPlayers).
+	constexpr auto kTownArrivalTimeOut = std::chrono::seconds(kTicketExpireSec + 5);
+
+	std::vector<uint64_t> townAckTimeOutDedis;
+	std::vector<uint64_t> townArrivalTimeoutSessions;
+	sessions_.ForEach([&](PlayerSession& playerSession)
+		{
+			if (playerSession.location != PlayerLocation::TownPending)
+			{
+				return;
+			}
+
+			if (!playerSession.townAcked && now - playerSession.townSentAt >= kAckTimeout)
+			{
+				townAckTimeOutDedis.push_back(playerSession.townDediSessionId);
+			}
+			else if (playerSession.townAcked && now - playerSession.townSentAt >= kTownArrivalTimeOut)
+			{
+				townArrivalTimeoutSessions.push_back(playerSession.session->Id());
+			}
+		});
+
+	for (uint64_t dediSessionId : townAckTimeOutDedis)
+	{
+		if (PlayerSession* dediSession = sessions_.Find(dediSessionId); dediSession && !dediSession->disconnecting)
+		{
+			spdlog::warn("[Town] dedi session {} expect ack timeout, disconnect", dediSessionId);
+			DisconnectSession(*dediSession);
+		}
+	}
+
+	for (uint64_t sessionId : townArrivalTimeoutSessions)
+	{
+		if (PlayerSession* playerSession = sessions_.Find(sessionId); playerSession && playerSession->location == PlayerLocation::TownPending)
+		{
+			FailTownEnter(*playerSession, TownEnterFailReason::TimeOut);
 		}
 	}
 }
@@ -602,7 +669,7 @@ void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, con
 void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
-	if (!playerSession || playerSession->state != LoginState::InWorld || playerSession->roomId != 0)
+	if (!playerSession || playerSession->state != LoginState::InWorld || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
 	{
 		// 월드를 아직 안 골랐거나 방안에서 캐릭터를 바꾸려함.
 		SendJson(*session, PacketId::S2C_SelectCharacterResult, { {"result",AuthResult::InvalidRequest} });
@@ -637,7 +704,7 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 			}
 			
 			// DB를 기다리는 사이에 방에 들어갔다면 캐릭터를 바꾸면 안된다.
-			if (playerSession->state != LoginState::InWorld || playerSession->roomId != 0)
+			if (playerSession->state != LoginState::InWorld || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
 			{
 				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
 				return;
@@ -850,14 +917,33 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 
 void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)
 {
-	const bool canRegister = (packetId == PacketId::D2S_Register && playerSession.state == LoginState::Connected);
-	const bool canStatus = (packetId == PacketId::D2S_Status && playerSession.state == LoginState::Dedi);
-	const bool canAck = (packetId == PacketId::D2S_AllocateAck && playerSession.state == LoginState::Dedi);
 
-	if (!canRegister && !canStatus && !canAck)
+	// 등록은 첫 패킷(Connected)에서만, 나머지는 등록 뒤(Dedi)에서만.
+	bool allowed = false;
+
+	switch (packetId)
 	{
-		spdlog::warn("[Dedi] session {} packet id={} not allowed in state {}, disconnect",
-			session->Id(), static_cast<uint16_t>(packetId), static_cast<int>(playerSession.state));
+	case PacketId::D2S_Register:
+	{
+		allowed = (playerSession.state == LoginState::Connected);
+		break;
+	}
+	case PacketId::D2S_Status:
+	case PacketId::D2S_AllocateAck:
+	case PacketId::D2S_ExpectAck:
+	case PacketId::D2S_PlayerJoined:
+	case PacketId::D2S_PlayerLeft:
+	{
+		allowed = (playerSession.state == LoginState::Dedi);
+		break;
+	}
+	default:
+		break;
+	}
+
+	if (!allowed)
+	{
+		spdlog::warn("[Dedi] session {} packet id={} not allowed in state {}, disconnect", session->Id(), static_cast<uint16_t>(packetId), static_cast<int>(playerSession.state));
 		DisconnectSession(playerSession);
 		return;
 	}
@@ -869,18 +955,48 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 		return;
 	}
 
-	if (canRegister)
+	switch (packetId)
+	{
+	case PacketId::D2S_Register:
 	{
 		HandleDediRegister(session, playerSession, req);
+		break;
 	}
-	else if (canStatus)
+
+	case PacketId::D2S_Status:
 	{
 		HandleDediStatus(session, playerSession, req);
+		break;
 	}
-	else
+
+	case PacketId::D2S_AllocateAck:
 	{
 		HandleDediAllocateAck(session, playerSession, req);
+		break;
 	}
+
+	case PacketId::D2S_ExpectAck:
+	{
+		HandleDediExpectAck(session, playerSession, req);
+		break;
+	}
+
+	case PacketId::D2S_PlayerJoined:
+	{
+		HandleDediPlayerJoined(session, playerSession, req);
+		break;
+	}
+
+	case PacketId::D2S_PlayerLeft:
+	{
+		HandleDediPlayerLeft(session, playerSession, req);
+		break;
+	}
+
+	default:
+		break;
+	}
+	
 }
 
 void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
@@ -1042,6 +1158,129 @@ void GameServer::HandleDediAllocateAck(const std::shared_ptr<ISession>& session,
 	room->tickets.clear();
 
 	spdlog::info("[Raid] room {} matchId={} acked, travel sent", room->roomId, matchId);
+}
+
+void GameServer::HandleEnterTown(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	// 캐릭터를 골랐고, 방 밖이고, 아직 어느 데디로도 가는 중이 아닐 때만.
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
+	{
+		SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason",TownEnterFailReason::InvalidRequest} });
+		return;
+	}
+	SendToTown(*playerSession);
+}
+
+void GameServer::HandleTownEnterFailed(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	// Travel을 보낸 뒤(acked)에만 의미가 있다. 늦은 중복 보고는 무시.
+	if (!playerSession || playerSession->location != PlayerLocation::TownPending || !playerSession->townAcked)
+	{
+		return;
+	}
+
+	spdlog::info("[Town] session {} character {} reported travel failure", session->Id(), playerSession->character.characterId);
+	ClearTown(*playerSession); // 클라가 보낸 보고라 응답하지 않는다.
+}
+
+void GameServer::HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = FindTownDedi(session, playerSession);
+	if (!dedi)
+	{
+		return;
+	}
+
+	uint64_t characterId = 0;
+	bool ok = false;
+	if (!GetUInt(req, "characterId", UINT64_MAX, characterId) || characterId == 0 || !GetBool(req, "ok", ok))
+	{
+		spdlog::warn("[Town] serverId={} bad expect ack, disconnect", dedi->serverId);
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	// 늦은, 중복 Ack(이미 실패 처리 했거나 이미 Ack함) -> 무시, 끊지 않는다.
+	PlayerSession* player = FindTownPlayer(session->Id(), characterId);
+	if (!player || player->location != PlayerLocation::TownPending || player->townAcked)
+	{
+		spdlog::info("[Town] serverId={} stale expect ack character {}, ignore", dedi->serverId, characterId);
+		return;
+	}
+
+	if (!ok)
+	{
+		FailTownEnter(*player, TownEnterFailReason::ServerFailed);
+		return;
+	}
+
+	player->townAcked = true;
+	player->townSentAt = std::chrono::steady_clock::now(); // 여기부터 도착 타임아웃을 잰다.
+
+	const std::string address = dedi->ip + ":" + std::to_string(dedi->port);
+	SendJson(*player->session, PacketId::S2C_TravelToTown, { {"address",address},{"ticket",player->townTicket} });
+	player->townTicket.clear();
+
+	spdlog::info("[Town] session {} character {} acked, travel sent", player->session->Id(), characterId);
+}
+
+void GameServer::HandleDediPlayerJoined(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = FindTownDedi(session, playerSession);
+	
+	if (!dedi)
+	{
+		return;
+	}
+
+	uint64_t characterId = 0;
+	if (!GetUInt(req, "characterId", UINT64_MAX, characterId) || characterId == 0)
+	{
+		spdlog::warn("[Town] serverId={} bad player joined, disconnect", dedi->serverId);
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	PlayerSession* player = FindTownPlayer(session->Id(), characterId);
+	if (!player || player->location != PlayerLocation::TownPending || !player->townAcked)
+	{
+		// MatchServer가 보낸 적 없는 입장. 5단계에서 S2D_Kick으로 내보낸다.
+		// 일단 경고만.
+		spdlog::warn("[Town] serverId={} unexpected player joined character {}", dedi->serverId, characterId);
+		return;
+	}
+
+	player->location = PlayerLocation::InTown;
+	spdlog::info("[Town] session {} character {} in town serverId {}", player->session->Id(), characterId, dedi->serverId);
+}
+
+void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = FindTownDedi(session, playerSession);
+	if (!dedi)
+	{
+		return;
+	}
+
+	uint64_t characterId = 0;
+	if (!GetUInt(req, "characterId", UINT64_MAX, characterId) || characterId == 0)
+	{
+		spdlog::warn("[Town] serverId={} badf player left, disconnect", dedi->serverId);
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	PlayerSession* player = FindTownPlayer(session->Id(), characterId);
+	if (!player || player->location != PlayerLocation::InTown)
+	{
+		spdlog::info("[Town] serverId={} player left character {} not in town, ignore", dedi->serverId, characterId);
+		return;
+	}
+
+	ClearTown(*player);
+	spdlog::info("[Town] session {} character {} left town", player->session->Id(), characterId);
 }
 
 void GameServer::LeaveRoom(PlayerSession& playerSession)
@@ -1211,4 +1450,90 @@ void GameServer::ReleaseDediRoom(DediInfo& dedi)
 		ResetStart(*room);
 		BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} });
 	}
+}
+
+void GameServer::SendToTown(PlayerSession& playerSession)
+{
+	DediInfo* town = dedis_.FindTown([this](const DediInfo& dedi)
+		{
+			const PlayerSession* dediSession = sessions_.Find(dedi.sessionId);
+			return dediSession && !dediSession->disconnecting; // 끊기는 중인 데디는 고르지 않는다.
+		});
+
+	if (!town)
+	{
+		FailTownEnter(playerSession, TownEnterFailReason::NoServer);
+		return;
+	}
+
+	PlayerSession* townSession = sessions_.Find(town->sessionId); // usable에서 있는 걸 확인함.
+
+	playerSession.location = PlayerLocation::TownPending;
+	playerSession.townDediSessionId = town->sessionId;
+	playerSession.townAcked = false;
+	playerSession.townSentAt = std::chrono::steady_clock::now();
+	playerSession.townTicket = MakeTicket();
+
+	const CharacterInfo& character = playerSession.character;
+	SendJson(*townSession->session, PacketId::S2D_ExpectPlayer, { {"ticket",playerSession.townTicket},{"characterId",character.characterId},
+		{"accountId",playerSession.accountId},{"classId",character.classId},
+		{"name",character.name},{"expireSec",kTicketExpireSec} });
+	spdlog::info("[Town] session {} character {} -> town serverId={} expect sent", playerSession.session->Id(), character.characterId, town->serverId);
+}
+
+void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason)
+{
+	spdlog::info("[Town] session {} character {} twon enter failed reason={}", playerSession.session->Id(), playerSession.character.characterId, static_cast<int>(reason));
+	ClearTown(playerSession);
+	if (!playerSession.disconnecting)
+	{
+		SendJson(*playerSession.session, PacketId::S2C_TownEnterFailed, { {"reason",reason} });
+	}
+
+}
+
+PlayerSession* GameServer::FindTownPlayer(uint64_t dediSessionId, uint64_t characterId)
+{
+	PlayerSession* found = nullptr;
+	sessions_.ForEach([&](PlayerSession& playerSession)
+		{
+			if (!found && !playerSession.disconnecting && playerSession.location != PlayerLocation::None && playerSession.townDediSessionId == dediSessionId && playerSession.character.characterId == characterId)
+			{
+				found = &playerSession;
+			}
+		});
+	return found;
+}
+
+DediInfo* GameServer::FindTownDedi(const std::shared_ptr<ISession>& session, PlayerSession& playerSession)
+{
+	DediInfo* dedi = dedis_.Find(session->Id());
+	if (!dedi || dedi->role != DediRole::Town)
+	{
+		spdlog::warn("[Town] session {} sent town packet but is not a town dedi, disconnect", session->Id());
+		DisconnectSession(playerSession);
+		return nullptr;
+	}
+	return dedi;
+}
+
+void GameServer::ReleaseTownPlayers(uint64_t dediSessionId)
+{
+	sessions_.ForEach([&](PlayerSession& playerSession)
+		{
+			if (playerSession.location == PlayerLocation::None || playerSession.townDediSessionId != dediSessionId)
+			{
+				return;
+			}
+
+			if (playerSession.location == PlayerLocation::TownPending)
+			{
+				FailTownEnter(playerSession, TownEnterFailReason::ServerFailed);
+			}
+			else
+			{
+				// InTown: 클라는 자기 게임 연결 끊김(NetworkFailure) 으로 안다. -> 4단계에서 캐릭터 선택 화면으로.
+				ClearTown(playerSession);
+			}
+		});
 }

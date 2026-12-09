@@ -46,6 +46,13 @@ private:
 
 	void HandleDediAllocateAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 
+	void HandleEnterTown(const std::shared_ptr<ISession>& session);
+	void HandleTownEnterFailed(const std::shared_ptr<ISession>& session);
+
+	void HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	void HandleDediPlayerJoined(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	void HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+
 	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게 따로 응답하지 않는다 (시작 중이면 CancelStart의 StartCancelled는 본인도 받는다).
 	void LeaveRoom(PlayerSession& playerSession);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
@@ -60,6 +67,17 @@ private:
 	void CancelStart(Room& room, CancelReason reason, bool notifyDedi);
 	// 데디에 묶인 방 정리 (데디 끊김 E6). Starting이면 취소, InGame이면 1차 임시로 Waiting 복귀.
 	void ReleaseDediRoom(DediInfo& dedi);
+
+	// 마을로 보내는 공용 처리 (C2S_EnterTown, 레이드 종료 둘 다 여기로).
+	void SendToTown(PlayerSession& playerSession);
+	// 마을 입장 실패: 위치를 None으로 되돌리고 클라에 TownEnterFailed.
+	void FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason);
+	// 이 마을 데디로 가능 중이거나 그 안에 있는 캐릭터의 세션. 없으면 nullptr.
+	PlayerSession* FindTownPlayer(uint64_t dediSessionId, uint64_t characterId);
+	// 마을 데디가 아니면 끊고 nullptr(데디가 엉뚱한 패킷을 보냄).
+	DediInfo* FindTownDedi(const std::shared_ptr<ISession>& session, PlayerSession& playerSession);
+	// 마을 데디가 끊김. 그 데디로 가던/있던 플레이어 정리.
+	void ReleaseTownPlayers(uint64_t dediSessionId);
 
 private:
 	IAccountStore& store_;
