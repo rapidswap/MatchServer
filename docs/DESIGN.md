@@ -76,8 +76,8 @@ CREATE TABLE accounts (
   → A2 = "등록·할당 프로토콜 + 프로세스 실행기"다. 프로토콜은 A1과 같으니 먼저 만들고, 실행기(포트 배정·부팅 대기·종료 정리·서버 빌드 필요)는 4차로 미룬다
 - 티켓: 데디에게 먼저 전달(B1), 데디의 `D2S_AllocateAck`를 받은 뒤에 클라에게 보낸다(C2)
   → PreLogin은 동기 함수라 서버 왕복을 기다릴 수 없다. Ack를 기다리면 "클라가 데디보다 먼저 도착해서 거절"이 생기지 않는다
-- 티켓은 `ticket → characterId`로 묶는다. 클라는 `?Ticket=..&Cid=..`로 접속하고, PreLogin은 존재·일치·만료를 보고 통과하면 즉시 삭제한다
-  → 남의 티켓은 Cid가 안 맞아 막히고, 같은 티켓 재사용은 이미 지워져 막힌다. 거절은 PreLogin 에러 문자열로 끝 (월드 입장 전이라 따로 끊을 대상이 없고, 클라는 NetworkFailure로 메시지를 받는다)
+- 티켓은 `ticket → characterId`로 묶는다. 클라는 `?Ticket=..?CharacterId=..`로 접속하고, PreLogin은 존재·일치·만료를 보고 통과하면 즉시 삭제한다
+  → 남의 티켓은 CharacterId가 안 맞아 막히고, 같은 티켓 재사용은 이미 지워져 막힌다. 거절은 PreLogin 에러 문자열로 끝 (월드 입장 전이라 따로 끊을 대상이 없고, 클라는 NetworkFailure로 메시지를 받는다)
   → 나중 주의: 재접속·관전은 1회용 티켓과 충돌한다 → 서버가 새 티켓을 재발급하는 흐름이 따로 필요
 - 시작 조건: 방장만, 인원 ≥ `minMembersToStart`(설정값, 기본 4, 개발 1), 전원 준비 확인(2차)
   → 레이드는 4인 콘텐츠지만 4인 고정이면 클라 2개로 테스트할 수 없다
@@ -129,7 +129,7 @@ CREATE TABLE accounts (
 서버: 방 Starting, 데디 Reserved, matchId·플레이어별 티켓 생성 → S2D_Allocate
 데디: 티켓 목록 저장, WaitingForPlayers, 60초 게이트 시작 → D2S_AllocateAck
 서버: 각 멤버에게 S2C_TravelToRaid(주소, 자기 티켓, matchId)
-클라: ClientTravel("ip:port?Ticket=..&Cid=..")
+클라: ClientTravel("ip:port?Ticket=..?CharacterId=..")
 데디: PreLogin 검사 통과 → 티켓 삭제 → PostLogin, 인원이 다 차면 InGame → D2S_Status(InGame)
 서버: 방 InGame → 멤버에게 RoomUpdate
 ```
@@ -249,7 +249,7 @@ Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`R
 - 데디 선택: 레이드 할당(`FindIdle`)은 raid 데디만, 마을은 `FindTown`으로 인원이 가장 적은 town 데디
 - 첫 마을 입장은 클라가 요청한다(`C2S_EnterTown`). 캐릭터 선택 직후 서버가 먼저 보내지 않는다
   → 요청-응답 순서를 지켜야 기존 클라·더미 테스트의 "다음 패킷이 응답" 가정이 깨지지 않는다
-- 데디에 보내는 정보: `{ticket, characterId, accountId, classId, name, expireSec}`. 클라 URL에는 티켓과 Cid만
+- 데디에 보내는 정보: `{ticket, characterId, accountId, classId, name, expireSec}`. 클라 URL에는 티켓과 CharacterId만
   → 이름·직업은 클라가 보낸 값을 믿지 않는다. 데디는 티켓으로 미리 받은 값을 찾는다
 - 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid)을 로그인 상태와 따로 둔다. None이 아니면 캐릭터 재선택·재입장 요청을 거절
 - 실패 시 클라는 캐릭터 선택 화면에 머문다. MatchServer TCP가 끊긴 경우만 로그인 화면으로
@@ -264,7 +264,7 @@ sequenceDiagram
     M->>T: S2D_ExpectPlayer (204) {ticket, characterId, accountId, classId, name, expireSec}
     T->>M: D2S_ExpectAck (104) {characterId, ok}
     M->>C: S2C_TravelToTown (60) {address, ticket}
-    C->>T: ClientTravel address?Ticket=..?Cid=..
+    C->>T: ClientTravel address?Ticket=..?CharacterId=..
     T->>M: D2S_PlayerJoined (105) {characterId}
     T->>M: D2S_PlayerLeft (106) {characterId}
 ```
@@ -285,7 +285,7 @@ sequenceDiagram
 |---|---|---|
 | 1 | 패킷·enum, 데디 role 등록, `FindTown` | 완료 `01bc64d` |
 | 2 | 위치 상태, `SendToTown`, ExpectAck, 타임아웃, Joined/Left | 완료 `ad9a075` (dummy_client `town` 모드는 아직) |
-| 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 Cid 중복 시 기존 접속 킥) | 예정 |
+| 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 예정 |
 | 4 | 언리얼 클라 이동·실패 처리 | 예정 |
 | 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 예정 |
 | 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
