@@ -341,7 +341,72 @@ sequenceDiagram
 | 2 | `FindTown(worldId)`, `SendToTown`이 플레이어 월드 전달 | 완료 |
 | 3 | 월드 재선택 허용 (재선택하면 선택한 캐릭터를 비운다) | 완료 |
 | 4 | dummy_client `worlds` 모드 (등록 거절 4종, 월드 1 전용 데디 입장, 재선택 허용·거절). 다른 월드 전용 데디 제외는 `kWorlds`에 월드가 하나라 월드를 늘릴 때 확인 | 완료 |
-| 5 | 언리얼 데디 `-WorldId=` → Register에 실어 보냄 | 예정 |
+| 5 | 언리얼 데디 `-WorldId=` → Register에 실어 보냄 | 완료 (EK `dd6be522`) |
+
+### 4-4. 마을 마지막 위치 저장·복원 설계 (2026-12-11 확정)
+
+마을을 떠난 자리를 저장해 두고, 다음에 마을에 들어올 때 그 자리에 스폰한다. 레이드를 다녀오면 레이드에 들어간 자리로 돌아온다.
+저장 위치가 없거나 쓸 수 없으면 맵의 PlayerStart로 보낸다.
+
+#### 결정
+- 저장 위치는 MatchServer DB `characters`에 둔다. `last_x`, `last_y`, `last_z`, `last_yaw` (FLOAT, NULL 허용). NULL이면 "저장 위치 없음"(첫 접속)
+  → 데디에는 DB가 없고 데디가 꺼지면 메모리 값도 사라진다. 위치는 캐릭터에 딸린 영구 데이터다
+- 저장 시점은 `D2S_PlayerLeft` 하나다. 본문에 선택 필드 `"pos":{"x","y","z","yaw"}`를 붙인다
+  → 로그아웃·레이드 이동·연결 끊김이 모두 데디 Logout을 지나므로 한 곳에서 처리된다. 레이드로 갈 때도 마을 Logout이 일어나 입장 지점이 저장된다
+- 중복 접속으로 킥된 옛 접속(`SilentLeaves`)은 `PlayerLeft`를 보내지 않으므로 위치도 저장하지 않는다. 새 접속이 떠날 때 저장된다
+- 데디 비정상 종료 때는 저장되지 않는다(마지막 저장 위치로 돌아감). 주기 저장은 필요해지면 추가한다
+- MatchServer는 `pos`를 검사한다. 네 값 모두 유한한 숫자이고 `|x|,|y|,|z| ≤ 1e6`일 때만 저장, 아니면 경고 로그 후 위치만 버린다(퇴장 처리는 그대로)
+  → 등록된 데디만 보내는 값이지만 데디 버그로 NaN·쓰레기 값이 DB에 남으면 매 접속이 깨진다
+- 저장은 플레이어 세션이 없어도 한다(characterId 기준 `UPDATE`). 클라가 게임을 끄면 MatchServer TCP가 먼저 끊기고 `PlayerLeft`가 나중에 올 수 있다
+  → 지금 `HandleDediPlayerLeft`는 세션을 못 찾으면 무시한다. 위치 저장은 그 검사보다 앞에서 한다. 세션이 있으면 캐시(`CharacterInfo`)도 같이 갱신한다
+- 전달: 캐릭터 목록 조회(`ListCharacters`) 때 위치를 같이 읽어 `CharacterInfo`에 캐시하고, `S2D_ExpectPlayer`에 선택 필드 `"pos"`로 싣는다. 없으면 필드를 뺀다
+  → 클라에는 보내지 않는다. 위치는 서버(데디)만 쓴다. 선택 필드라 옛 데디 빌드도 그대로 동작한다(4-3 worldId와 같은 이유)
+- 데디 스폰(EK): `RestartPlayer`를 오버라이드해 town 데디이고 저장 위치가 있으면 `RestartPlayerAtTransform`, 아니면 기본 경로(PlayerStart)
+  - 저장 위치는 `FindTeleportSpot`으로 설 수 있는지 확인한다. 실패하면 경고 로그 후 PlayerStart로 (맵 수정으로 벽 안·허공이 된 경우)
+  - raid 데디는 저장 위치를 쓰지 않는다(항상 PlayerStart)
+  - 저장 위치는 접속당 한 번만 쓴다(꺼내면 지운다)
+- PlayerStart 대체 처리(EK `AEKGameModeBase`, 모든 맵 공통): 엔진 `ChoosePlayerStart`가 null이면(유일한 시작 지점이 차 있고 비켜 설 자리도 없음) 맵의 PlayerStart 중 무작위 하나를 쓰고 경고 로그. PlayerStart가 아예 없으면 null 그대로 두고 에러 로그. 기본 Pawn 스폰은 `AdjustIfPossibleButAlwaysSpawn`
+  → 엔진 기본은 null일 때 WorldSettings 위치(원점)에 스폰해 맵 밖 검은 화면이 된다(2026-12-11 마을 2인 접속에서 확인)
+
+#### 시퀀스
+```mermaid
+sequenceDiagram
+    participant C as 클라
+    participant T as 마을 데디
+    participant M as MatchServer
+    participant D as DB
+    Note over T: 퇴장 (로그아웃·레이드 이동·끊김)
+    T->>M: D2S_PlayerLeft {characterId, pos?}
+    M->>D: UPDATE characters SET last_* WHERE character_id
+    Note over C,D: 다음 접속
+    C->>M: 캐릭터 목록·선택
+    M->>D: SELECT ..., last_x, last_y, last_z, last_yaw
+    C->>M: C2S_EnterTown
+    M->>T: S2D_ExpectPlayer {..., pos?}
+    T->>T: Arrivals[characterId]에 보관
+    C->>T: 접속 (티켓)
+    T->>T: RestartPlayer: 저장 위치 검사 통과 → 그 자리 / 아니면 PlayerStart
+```
+
+#### 실패
+| 상황 | 처리 |
+|---|---|
+| `pos` 없음 (첫 접속, 옛 데디) | 저장 안 함 / PlayerStart |
+| `pos` 값이 유한하지 않거나 범위 밖 | 경고 로그, 위치만 버림 |
+| DB UPDATE 실패 | 에러 로그, 이전 위치 유지 |
+| 저장 위치에 설 수 없음 | 데디 경고 로그, PlayerStart |
+| PlayerStart가 차 있고 비켜 설 자리 없음 | 무작위 PlayerStart에 겹쳐 스폰 (캐릭터 이동이 밀어냄) |
+| 맵에 PlayerStart 없음 | 데디 에러 로그 (맵 설정 실수) |
+
+알려진 한계: 나가자마자 다시 들어오면 `UPDATE`보다 목록 조회가 먼저 끝나 한 번 전 위치에 설 수 있다. 세션이 살아 있는 경우는 캐시 갱신으로 막힌다.
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | EK PlayerStart 대체 처리 (`ChoosePlayerStart`, `SpawnDefaultPawnAtTransform`) | 예정 |
+| 2 | DB 마이그레이션 `V004` (`last_*` 컬럼), `ListCharacters`·`CharacterInfo`에 위치, `SavePosition` | 예정 |
+| 3 | `D2S_PlayerLeft` pos 검사·저장, `S2D_ExpectPlayer` pos 전달, dummy_client 확인 | 예정 |
+| 4 | EK 데디: Logout 때 pos 전송, Arrivals에 보관, `RestartPlayer` 복원·검사 | 예정 |
 
 ## 5. 패킷 (shared/PacketDefs.h)
 
