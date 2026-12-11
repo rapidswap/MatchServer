@@ -62,7 +62,7 @@ CREATE TABLE accounts (
 - 티켓을 미리 내려주는 이유: PreLogin에서 TCP 서버 왕복(비동기 대기) 없이 즉시 판단
 - 연결이 끊기면 데디 서버가 3초마다 재접속하고 매번 Register를 다시 보낸다 (어느 쪽이 재시작해도 복구)
 - 할당 직후 하트비트 전 중복 할당을 막기 위해 Reserved 상태를 둔다
-- 테스트 모드: 데디 서버를 `-NoAuth`로 실행하면 TCP 연결/티켓 검사를 생략 (클라 팀원이 서버 없이 작업)
+- 테스트 모드: 데디 서버를 `-NoAuth`로 실행하면 TCP 연결/티켓 검사를 생략 (계획, 미구현). 현재 언리얼은 에디터 빌드(`WITH_EDITOR`)에서만 티켓 없는 접속을 허용한다 (`AEKGameModeBase::PreLogin`)
 - 티켓에는 만료 시간(약 30초)을 둔다
 
 ### 4-1. 레이드 시작 설계 (6단계, 2026-12-04 확정)
@@ -91,7 +91,7 @@ CREATE TABLE accounts (
   → 끊김은 거절할 수 없고, 의도적 퇴장을 서버가 막으면 UI와 상태가 어긋난다. 대신 UI가 그동안 퇴장 버튼을 비활성화
 - Starting/InGame 방에 입장 요청은 거절 (`RoomResult::RoomInGame = 12`)
   → 할당된 티켓 수와 방 인원이 어긋나면 안 된다
-- 방장이 나가면 해산이 아니라 방장 위임 (다음 멤버에게). 해산은 마지막 사람이 나갈 때만 (3차, 기존 5-C 규칙 변경)
+- 방장이 나가면 해산이 아니라 방장 위임 (다음 멤버에게). 해산은 마지막 사람이 나갈 때만 (3차, 기존 5-C 규칙 변경. 현재 코드는 방장이 나가면 방을 해산한다)
   → "방 유지"와 충돌한다. 레이드 중 방장이 튕겼다고 파티 전체가 흩어지면 안 된다
 - 레이드 중 한 명이 튕기면(데디가 감지 → `D2S_PlayerLeft`) 지금은 레이드 종료 → 전원 파티창으로 (`S2C_RaidEnded`)
   → 최종 목표(남은 사람 진행, 복귀 시 관전, 재시도 전 대기)는 재접속 티켓이 필요해서 나중에
@@ -143,7 +143,7 @@ CREATE TABLE accounts (
 | 티켓 만료 | 30초 (TravelToRaid 송신부터) | PreLogin은 맵 로딩 전에 일어난다 |
 | 도착 게이트 | 60초 (Ack부터) | 티켓 만료 + 로딩 시간보다 길어야 "만료"로 오판하지 않는다 |
 | 하트비트 | 2초 간격, 6초 초과 시 Dead | 3번 연속 놓치면 죽은 것으로 |
-| 최소 인원 | 기본 4, 개발 1 | 테스트 |
+| 최소 인원 | 실제 규칙 4. 코드 기본값은 현재 2(`aeab538`, 테스트용), 개발 1 | 테스트 |
 
 #### 패킷
 
@@ -164,15 +164,15 @@ CREATE TABLE accounts (
 
 | 번호 | 이름 | 본문 | 비고 |
 |---|---|---|---|
-| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key"}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음 |
+| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role"}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음 |
 | 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
 | 101 | `D2S_Status` | `{"state","players"}` | 2초마다, 하트비트 겸용 |
 | 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
 | 103 | `D2S_AllocateAck` | `{"matchId","ok"}` | C2 |
 | 203 | `S2D_Cancel` | `{"matchId"}` | 시작 처리 중 취소 |
-| 104 | `D2S_PlayerLeft` | `{"matchId","characterId"}` | 3차 |
-| 102 | `D2S_Result` | `{"matchId","outcome","missing":[...]}` outcome: Cleared, Failed, Aborted | |
-| 202 | `S2D_Kick` | `{"matchId","characterId"}` | 3차 |
+| 106 | `D2S_PlayerLeft` | `{"characterId"}` | 마을은 처리, 레이드는 3차 (104는 마을용 `D2S_ExpectAck`) |
+| 102 | `D2S_Result` | 설계 `{"matchId","outcome","missing":[...]}` outcome: Cleared, Failed, Aborted. 현재 `PacketDefs.h` 주석은 `{"matchId","result"}` | 미처리 |
+| 202 | `S2D_Kick` | `{"characterId","reason"}` (`PacketDefs.h` 기준) | 미처리, 3차 |
 
 #### 단계
 
@@ -203,7 +203,7 @@ CREATE TABLE accounts (
   → 하나라도 빠지면 방이 Starting에 갇힌다. 알림이 없으면 클라 UI가 "시작 중"에 멈춘다
 - 방 InGame은 데디 `D2S_Status(InGame)`(전원 도착) 기준. 서버도 `startedAt`부터 70초 안전장치
   → 도착은 데디만 안다. 다른 프로세스를 기다리는 상태에는 서버 쪽 시간 제한이 반드시 있어야 한다
-- 설정은 `GameConfig{dediKey, minMembersToStart}`로 묶는다. `"raid":{"minMembersToStart":1}`, 없으면 4. 데디는 첫 번째 Idle
+- 설정은 `GameConfig{dediKey, minMembersToStart}`로 묶는다. `"raid":{"minMembersToStart":1}`, 없으면 2(현재 코드 기본값, 테스트용 `aeab538`. 실제 규칙은 4). 데디는 첫 번째 Idle
   → 최소 인원의 안전한 기본값은 실제 규칙(4). 데디 고르기 기준은 실행기(4차)와 함께
 
 **데이터·enum**
@@ -284,9 +284,9 @@ sequenceDiagram
 | 단계 | 내용 | 상태 |
 |---|---|---|
 | 1 | 패킷·enum, 데디 role 등록, `FindTown` | 완료 `01bc64d` |
-| 2 | 위치 상태, `SendToTown`, ExpectAck, 타임아웃, Joined/Left | 완료 `ad9a075` (dummy_client `town` 모드는 아직) |
-| 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 예정 |
-| 4 | 언리얼 클라 이동·실패 처리 | 예정 |
+| 2 | 위치 상태, `SendToTown`, ExpectAck, 타임아웃, Joined/Left | 완료 `ad9a075`, dummy_client `town` 모드 `f962dd9` |
+| 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 완료 (EK PR 42 `5eee86ef`) |
+| 4 | 언리얼 클라 이동·실패 처리 | 완료 (EK PR 43 `51eaa87e`) |
 | 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 예정 |
 | 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
 
