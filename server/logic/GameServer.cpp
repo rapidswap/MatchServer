@@ -639,9 +639,12 @@ void GameServer::HandleWorldList(const std::shared_ptr<ISession>& session)
 void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
-	if (!playerSession || playerSession->state != LoginState::LoggedIn)
+
+	// 처음 고르기(LoggedIn) 또는 다시 고르기 (InWorld, 방 마을 밖에서만)
+	const bool canSelect = playerSession && (playerSession->state == LoginState::LoggedIn
+		|| (playerSession->state == LoginState::InWorld && playerSession->roomId == 0 && playerSession->location == PlayerLocation::None));
+	if (!canSelect)
 	{
-		// 이미 월드에 들어갔으면 거절 (월드 이동은 M1 이후).
 		SendJson(*session, PacketId::S2C_SelectWorldResult, { {"result",AuthResult::InvalidRequest} });
 		return;
 	}
@@ -652,11 +655,18 @@ void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, con
 	{
 		world = FindWorld(it->get<int64_t>());
 	}
+
 	if (!world)
 	{
 		spdlog::warn("[Logic] session {} select unknown world", session->Id());
 		SendJson(*session, PacketId::S2C_SelectWorldResult, { {"result",AuthResult::InvalidRequest} });
 		return;
+	}
+
+	// 월드를 다시 고르면 캐릭터도 다시 고르게 된다.
+	if (playerSession->state == LoginState::InWorld)
+	{
+		playerSession->character = CharacterInfo();
 	}
 
 	playerSession->state = LoginState::InWorld;
@@ -1026,6 +1036,25 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 		DisconnectSession(playerSession);
 		return;
 	}
+
+	// worldId는 선택 필드. 없으면 0 = 공용. (DESIGN 4-3)
+	if (req.contains("worldId"))
+	{
+		uint64_t worldId = 0;
+		const bool valid = GetUInt(req, "worldId", UINT16_MAX, worldId)
+			&& (worldId == 0 || FindWorld(static_cast<int64_t>(worldId)) != nullptr)
+			&& (info.role == DediRole::Town || worldId == 0); // raid는 공용만
+
+		if (!valid)
+		{
+			spdlog::warn("[Dedi] session {} register bad worldId (role={}), disconnect", session->Id(), roleStr);
+			DisconnectSession(playerSession);
+			return;
+		}
+
+		info.worldId = static_cast<uint16_t>(worldId);
+	}
+
 	
 	info.port = static_cast<uint16_t>(port);
 	info.lastStatusAt = std::chrono::steady_clock::now(); // 등록 순간을 첫 하트비트로 친다.
@@ -1034,7 +1063,8 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 	playerSession.state = LoginState::Dedi;
 	const DediInfo& added = dedis_.Add(std::move(info));
 
-	spdlog::info("[Dedi] session {} registered serverId={} role={} port={} build={}", session->Id(), added.serverId, ToString(added.role), added.port, added.build);
+	spdlog::info("[Dedi] session {} registered serverId={} role={} world={} port={} build={}",
+		session->Id(), added.serverId, ToString(added.role), added.worldId, added.port, added.build);
 	SendJson(*session, PacketId::S2D_RegisterAck, { {"serverId",added.serverId} });
 }
 
@@ -1454,7 +1484,7 @@ void GameServer::ReleaseDediRoom(DediInfo& dedi)
 
 void GameServer::SendToTown(PlayerSession& playerSession)
 {
-	DediInfo* town = dedis_.FindTown([this](const DediInfo& dedi)
+	DediInfo* town = dedis_.FindTown(playerSession.worldId, [this](const DediInfo& dedi)
 		{
 			const PlayerSession* dediSession = sessions_.Find(dedi.sessionId);
 			return dediSession && !dediSession->disconnecting; // 끊기는 중인 데디는 고르지 않는다.
@@ -1478,7 +1508,8 @@ void GameServer::SendToTown(PlayerSession& playerSession)
 	SendJson(*townSession->session, PacketId::S2D_ExpectPlayer, { {"ticket",playerSession.townTicket},{"characterId",character.characterId},
 		{"accountId",playerSession.accountId},{"classId",character.classId},
 		{"name",character.name},{"expireSec",kTicketExpireSec} });
-	spdlog::info("[Town] session {} character {} -> town serverId={} expect sent", playerSession.session->Id(), character.characterId, town->serverId);
+	spdlog::info("[Town] session {} character {} world {} -> town serverId={} (dedi world {}) expect sent",
+		playerSession.session->Id(), character.characterId, playerSession.worldId, town->serverId, town->worldId);
 }
 
 void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason)

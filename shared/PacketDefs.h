@@ -71,7 +71,7 @@ enum class PacketId : uint16_t
 	C2S_EnterTown				= 64, //  캐릭터 선택 후 마을 입장 요청 -> TravelToTown 또는 TownEnterFailed.	
 
 	// 100 ~ 199: 데디 -> 서버.
-	D2S_Register				= 100, // {"instanceId":"guid","ip":"...","port":7777,"build":"...","key":"...","role":"raid|town"}
+	D2S_Register				= 100, // {"instanceId","ip","port","build","key","role":"raid|town","worldId":0(선택, town만 0이 아닐 수 있음)}
 	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
 	D2S_Status					= 101, // {"state":0,"players":0}  2초마다 (하트비트 겸용). 6초 동안 없으면 끊는다.
 	D2S_Result					= 102, // {"matchId":1,"result":0}

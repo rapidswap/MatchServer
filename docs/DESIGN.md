@@ -164,7 +164,7 @@ CREATE TABLE accounts (
 
 | 번호 | 이름 | 본문 | 비고 |
 |---|---|---|---|
-| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role"}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음 |
+| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role","worldId"(선택)}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음. worldId는 4-3 |
 | 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
 | 101 | `D2S_Status` | `{"state","players"}` | 2초마다, 하트비트 겸용 |
 | 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
@@ -291,6 +291,57 @@ sequenceDiagram
 | 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
 
 배포 주의: role을 보내지 않는 옛 데디 빌드는 `01bc64d` 이후 MatchServer에 등록할 수 없다. 서버 PC의 MatchServer와 데디 빌드는 함께 교체한다.
+
+### 4-3. 월드 구분 설계 (2026-12-11 확정)
+
+월드(서버)는 지금 **꼬리표로만 구분**하고 데디는 모든 월드가 같이 쓴다. 나중에 월드를 실제로 나누면 **마을 데디만 월드별**로 띄운다.
+그때 코드를 바꾸지 않고 데디 실행 인자(`-WorldId=`)만 바꾸면 되도록 지금 길을 만들어 둔다.
+
+#### 결정
+- 방(파티)은 월드 통합이다. 방 목록·입장은 월드를 보지 않고, 멤버는 각자 자기 `worldId`를 가진다 (`RoomMember.worldId`)
+  → 다른 월드 친구와도 레이드를 할 수 있게 한다
+- 레이드 데디는 월드 공용 풀이다. `FindIdle`은 월드를 보지 않는다
+  → 한 방에 여러 월드 사람이 섞이므로 레이드 데디는 특정 월드에 속할 수 없다
+- 마을 데디만 월드에 속할 수 있다. `D2S_Register`에 `"worldId"`를 **선택 필드**로 둔다. 없거나 0이면 "모든 월드 공용"
+  → 지금 데디는 전부 0이라 동작이 그대로다. 옛 데디 빌드도 그대로 등록된다(배포 순서 문제 없음)
+- 등록 검사: 0이 아닌 `worldId`는 `kWorlds`에 있어야 한다. raid 데디가 0이 아닌 값을 보내면 등록 거절 후 끊는다
+  → 잘못 띄운 데디를 조용히 받아 주면 원인을 찾기 어렵다. role 필수와 같은 이유
+- 마을 고르기: `FindTown(worldId)`는 `dedi.worldId == 0 || dedi.worldId == worldId`인 town 데디 중 인원이 가장 적은 것
+  → 공용 데디와 전용 데디가 섞여 있어도 동작한다. 전용 데디 우선 여부는 월드를 실제로 나눌 때 정한다
+- 레이드 → 마을 복귀는 같은 방이라도 각자 자기 `worldId`의 마을로 간다 (4-2 단계 6에서 사용)
+- 월드 재선택: `InWorld`이고 방에 없고(`roomId == 0`) 위치가 `None`이면 `C2S_SelectWorld`를 다시 받는다. 같은 월드·다른 월드 모두. 방이나 마을에 있으면 `InvalidRequest`
+  → 캐릭터 선택 화면에서 뒤로 가 다시 고르는 흐름이 막혀 있었다. 방·마을에 있는 동안 월드가 바뀌면 상태가 꼬인다
+- 캐릭터는 이번 범위에서 계정 공용 유지(월드와 무관). 월드별 캐릭터는 DB 변경이 필요해 따로 정한다
+
+#### 시퀀스 (마을 입장, 월드 1)
+```mermaid
+sequenceDiagram
+    participant T as 마을 데디 (-WorldId=0 또는 1)
+    participant M as MatchServer
+    participant C as 클라 (worldId=1)
+    T->>M: D2S_Register {..., role:"town", worldId}
+    M->>M: worldId 검사 → DediInfo.worldId 저장
+    C->>M: C2S_EnterTown
+    M->>M: FindTown(1): worldId 0 또는 1인 town 데디
+    M->>T: S2D_ExpectPlayer (이후 4-2와 같음)
+```
+
+#### 실패
+| 상황 | 처리 |
+|---|---|
+| 0이 아닌데 `kWorlds`에 없는 `worldId`로 등록 | 등록 거절 후 끊는다 |
+| raid 데디가 0이 아닌 `worldId`로 등록 | 등록 거절 후 끊는다 |
+| 그 월드(또는 공용) town 데디가 없음 | `S2C_TownEnterFailed{1 NoServer}` (4-2와 같음) |
+| 방·마을에 있는 동안 월드 재선택 | `S2C_SelectWorldResult{InvalidRequest}` |
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | `D2S_Register` worldId 선택 필드, 등록 검사, `DediInfo.worldId`, 로그 | 완료 |
+| 2 | `FindTown(worldId)`, `SendToTown`이 플레이어 월드 전달 | 완료 |
+| 3 | 월드 재선택 허용 (재선택하면 선택한 캐릭터를 비운다) | 완료 |
+| 4 | dummy_client `worlds` 모드 (등록 거절 4종, 월드 1 전용 데디 입장, 재선택 허용·거절). 다른 월드 전용 데디 제외는 `kWorlds`에 월드가 하나라 월드를 늘릴 때 확인 | 완료 |
+| 5 | 언리얼 데디 `-WorldId=` → Register에 실어 보냄 | 예정 |
 
 ## 5. 패킷 (shared/PacketDefs.h)
 

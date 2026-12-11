@@ -21,6 +21,7 @@ struct DediInfo
 	std::chrono::steady_clock::time_point lastStatusAt;		// 마지막 하트비트. OnTick이 이걸 읽는다.
 	uint64_t roomId = 0;									// 할당된 방 (Room.dediSessionId와 짝). 0이면 비어 있음.
 	DediRole role = DediRole::Raid;
+	uint16_t worldId = 0;	// 0 = 모든 월드 공용. town 데디만 0이 아닐 수 있다 (DESIGN 4-3).
 };
 
 class DediManager
@@ -46,10 +47,10 @@ public:
 		return nullptr;
 	}
 
-	// 입장시킬 마을 데디 (role=Town, usable(dedi)가 true, players 최소), 없으면 nullptr
+	// 입장시킬 마을 데디 (role=Town, 공용(0) 또는 같은 월드, usable(dedi)가 true, players 최소), 없으면 nullptr
 	// players는 D2S_Status 기준이라 막 티켓을 받은 인원은 빠져 있다.
 	template <typename F>
-	DediInfo* FindTown(F&& usable)
+	DediInfo* FindTown(uint64_t worldId, F&& usable)
 	{
 		DediInfo* best = nullptr;
 		for (auto& [id, dedi] : dedis_)
@@ -58,6 +59,12 @@ public:
 			{
 				continue;
 			}
+
+			if (dedi.worldId != 0 && dedi.worldId != worldId) // 다른 월드 전용 데디는 건너뜀.
+			{
+				continue;
+			}
+
 			if (best == nullptr || dedi.players < best->players)
 			{
 				best = &dedi;

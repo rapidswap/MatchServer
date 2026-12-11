@@ -265,7 +265,7 @@ void RunWorld(asio::ip::tcp::socket& socket, int clientNo, const std::string& id
 	Expect(clientNo, "select unknown world 99", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 99} }), AuthResult::InvalidRequest);
 	Expect(clientNo, "select world as string", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", "1"} }), AuthResult::InvalidRequest);
 	Expect(clientNo, "select world 1", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::Ok);
-	Expect(clientNo, "select world 1 again", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::InvalidRequest);
+	Expect(clientNo, "select world 1 again", SendJsonAndPrint(socket, clientNo, PacketId::C2S_SelectWorld, { {"worldId", 1} }), AuthResult::Ok); // DESIGN 4-3: 방·마을 밖에서는 다시 고를 수 있다
 	Expect(clientNo, "character list in world", SendJsonAndPrint(socket, clientNo, PacketId::C2S_CharacterList, nlohmann::json::object()), AuthResult::Ok);
 
 	spdlog::info("[client {}] waiting 11s (login timeout is 10s; in-world session must stay)", clientNo);
@@ -1247,6 +1247,97 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[town] done: {} failed (arrival 35s timeout not covered)", g_partyFail);
 }
 
+// DESIGN 4-3: worldId만 바꿔 등록해 본다. 거절이면 Ack 대신 끊김
+bool RegisterWithWorld(asio::io_context& io, const std::string& name, const std::string& key, const std::string& role,
+	const nlohmann::json& worldId, std::optional<Player>* outDedi = nullptr)
+{
+	Player d = ConnectDedi(io, name);
+	nlohmann::json reg = MakeDediRegister(key, role);
+	reg["worldId"] = worldId;
+	SendOnly(d, PacketId::D2S_Register, reg);
+	auto ack = RecvWithin(d, 2000);
+	const bool registered = ack && ack->first == static_cast<uint16_t>(PacketId::S2D_RegisterAck);
+	if (registered && outDedi)
+	{
+		outDedi->emplace(std::move(d));
+	}
+	return registered;
+}
+
+// DESIGN 4-3 월드 구분: 데디 worldId 등록 검사, 월드 전용 마을 데디로 입장, 월드 재선택
+void RunWorlds(const std::string& idPrefix, const std::string& pw)
+{
+	auto key = LoadDediKeyForTest("config/local.json");
+	if (!key)
+	{
+		spdlog::error("[worlds] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+		++g_partyFail;
+		return;
+	}
+
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+	using enum PacketId;
+
+	// 1) 등록 검사: 없는 월드, raid인데 0이 아님, 문자열, 음수 → 끊김
+	Check(!RegisterWithWorld(io, "w99", *key, "town", 99), "1 town worldId 99 (no such world) -> rejected");
+	Check(!RegisterWithWorld(io, "raidW1", *key, "raid", 1), "1 raid worldId 1 -> rejected (raid must be shared)");
+	Check(!RegisterWithWorld(io, "wStr", *key, "town", "1"), "1 worldId as string -> rejected");
+	Check(!RegisterWithWorld(io, "wNeg", *key, "town", -1), "1 worldId -1 -> rejected");
+	Check(RegisterWithWorld(io, "raidW0", *key, "raid", 0), "1 raid worldId 0 -> registered");
+
+	// 2) 월드 1 전용 마을 데디
+	std::optional<Player> townOpt;
+	Check(RegisterWithWorld(io, "townW1", *key, "town", 1, &townOpt), "2 town worldId 1 -> registered");
+	if (!townOpt)
+	{
+		return;
+	}
+	Player& T = *townOpt;
+	DediStatus(T, DediState::Idle);
+
+	// 플레이어 A (월드 1, 캐릭터 선택까지)
+	auto pA = std::make_unique<Player>(Player{ "A", asio::ip::tcp::socket(io) });
+	asio::connect(pA->socket, endpoints);
+	uint64_t cidA = 0;
+	if (!SetupPlayer(*pA, idPrefix + "A", pw, &cidA))
+	{
+		spdlog::error("[worlds] setup A failed, stop");
+		++g_partyFail;
+		return;
+	}
+	Player& A = *pA;
+
+	// 3) 월드 1 플레이어 → 월드 1 데디
+	EnterTown(A);
+	auto expect = RecvExpectPlayer(T);
+	Check(expect && expect->value("characterId", uint64_t{ 0 }) == cidA, "3 world-1 player -> ExpectPlayer at world-1 dedi");
+	TownAck(T, cidA, true);
+	Check(TownResultOf(A) == 0, "3 A TravelToTown");
+
+	// 4) 마을로 가는 중(TownPending)에는 월드를 다시 고를 수 없다
+	Check(ResultOf(Request(A, C2S_SelectWorld, { {"worldId", 1} }, S2C_SelectWorldResult)) == static_cast<int>(AuthResult::InvalidRequest),
+		"4 reselect world while TownPending -> InvalidRequest");
+
+	// 5) Joined → Left로 위치가 None이면 다시 고를 수 있고, 캐릭터 선택은 비워진다
+	SendOnly(T, D2S_PlayerJoined, { {"characterId", cidA} });
+	SendOnly(T, D2S_PlayerLeft, { {"characterId", cidA} });
+	ExpectNothing(A, "5 A gets nothing on Joined/Left");
+	Check(IsOk(Request(A, C2S_SelectWorld, { {"worldId", 1} }, S2C_SelectWorldResult)), "5 reselect world after leaving town -> Ok");
+	EnterTown(A);
+	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::InvalidRequest), "5 enter town right after reselect -> InvalidRequest (character cleared)");
+	ExpectNothing(T, "5 dedi gets no ExpectPlayer");
+
+	// 6) 방 안에서는 월드를 다시 고를 수 없다
+	Check(IsOk(Request(A, C2S_SelectCharacter, { {"characterId", cidA} }, S2C_SelectCharacterResult)), "6 select character again");
+	Check(IsOk(Request(A, C2S_CreateRoom, { {"title", "worlds test"} }, S2C_CreateRoomResult)), "6 create room");
+	Check(ResultOf(Request(A, C2S_SelectWorld, { {"worldId", 1} }, S2C_SelectWorldResult)) == static_cast<int>(AuthResult::InvalidRequest),
+		"6 reselect world in room -> InvalidRequest");
+
+	spdlog::info("[worlds] done: {} failed (other-world exclusion needs a 2nd world in kWorlds)", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -1378,6 +1469,17 @@ int main(int argc, char* argv[])
 			RunTown(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "worlds")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> worlds <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // worlds는 플레이어 + 데디 연결을 따로 만든다
+			RunWorlds(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "dedi")
 		{
 			socket.close(); // dedi는 자기 연결을 따로 만든다
@@ -1386,7 +1488,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|raid|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|raid|town|worlds|dedi)", mode);
 			return 1;
 		}
 
