@@ -78,6 +78,8 @@ private:
 	DediInfo* FindTownDedi(const std::shared_ptr<ISession>& session, PlayerSession& playerSession);
 	// 마을 데디가 끊김. 그 데디로 가던/있던 플레이어 정리.
 	void ReleaseTownPlayers(uint64_t dediSessionId);
+	// 마을로 가는 중이거나 마을 안이면 그 마을 데디에 S2D_Kick을 보내고 위치를 비운다 (중복 로그인, TCP 끊김).
+	void KickFromTown(PlayerSession& playerSession, KickReason reason);
 
 private:
 	IAccountStore& store_;

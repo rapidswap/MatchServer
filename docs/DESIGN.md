@@ -172,7 +172,7 @@ CREATE TABLE accounts (
 | 203 | `S2D_Cancel` | `{"matchId"}` | 시작 처리 중 취소 |
 | 106 | `D2S_PlayerLeft` | `{"characterId"}` | 마을은 처리, 레이드는 3차 (104는 마을용 `D2S_ExpectAck`) |
 | 102 | `D2S_Result` | 설계 `{"matchId","outcome","missing":[...]}` outcome: Cleared, Failed, Aborted. 현재 `PacketDefs.h` 주석은 `{"matchId","result"}` | 미처리 |
-| 202 | `S2D_Kick` | `{"characterId","reason"}` (`PacketDefs.h` 기준) | 미처리, 3차 |
+| 202 | `S2D_Kick` | `{"characterId","reason"}` (`PacketDefs.h` 기준) | 마을만 처리 (4-2 단계 5), 레이드는 3차 |
 
 #### 단계
 
@@ -287,8 +287,20 @@ sequenceDiagram
 | 2 | 위치 상태, `SendToTown`, ExpectAck, 타임아웃, Joined/Left | 완료 `ad9a075`, dummy_client `town` 모드 `f962dd9` |
 | 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 완료 (EK PR 42 `5eee86ef`) |
 | 4 | 언리얼 클라 이동·실패 처리 | 완료 (EK PR 43 `51eaa87e`) |
-| 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 예정 |
+| 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 완료 (아래 "단계 5 결정") |
 | 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
+
+#### 단계 5 결정: 마을 킥 (2026-12-11)
+- 버그: 같은 계정이 다른 곳에서 로그인하면 MatchServer는 옛 TCP만 끊었다. 마을 데디는 몰랐고, 데디의 중복 검사는 CharacterId만 봐서 같은 계정의 다른 캐릭터로 들어오면 두 캐릭터가 함께 마을에 남았다
+- `KickFromTown(player, reason)`: 위치가 `TownPending`·`InTown`이면 그 마을 데디에 `S2D_Kick{characterId, reason}`을 보내고 위치를 None으로. 호출하는 곳은 두 군데
+  - 중복 로그인: 옛 세션을 끊기 전에 바로 (방에서 바로 빼는 것과 같은 이유: `OnDisconnected`를 기다리면 새 세션이 먼저 들어올 수 있다)
+  - `OnDisconnected`: 클라 TCP가 끊기면 게임 연결도 끊는다 (위에서 이미 비웠으면 아무것도 안 함)
+- `TownPending`이어도 보낸다. 같은 TCP라 `ExpectPlayer`보다 늦게 도착하므로 데디는 받은 티켓을 지울 수 있다. 늦게 온 `ExpectAck`·`PlayerJoined`는 위치가 None이라 기존 규칙대로 무시된다
+- reason: `KickReason` `DuplicateLogin=1`, `Disconnected=2`
+- 데디(EK): 그 CharacterId의 아직 안 쓴 티켓·도착 데이터를 지우고, 접속 중이면 `KickPlayer`. 킥한 PC는 `PlayerLeft`를 보내지 않는다(`SilentLeaves`). 서버는 이미 위치를 비웠고, Left가 늦게 오면 같은 캐릭터로 다시 들어온 새 연결을 지울 수 있다
+  → 4-4 위치 저장을 만들 때는 이 경우 위치를 따로 보내는 방법을 정한다
+- 킥된 클라는 엔진 네트워크 오류로 기본 맵으로 간다. "연결이 끊겼습니다" 알림과 로그인 화면 이동은 클라 UI에서 처리한다(후속)
+- 레이드 데디 킥(4-1 3차)은 범위 밖. 레이드 데디는 `S2D_Kick`을 무시한다
 
 배포 주의: role을 보내지 않는 옛 데디 빌드는 `01bc64d` 이후 MatchServer에 등록할 수 없다. 서버 PC의 MatchServer와 데디 빌드는 함께 교체한다.
 
@@ -413,7 +425,7 @@ sequenceDiagram
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
 - D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106 (102는 미구현)
-- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 미구현)
+- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 마을 데디만 처리)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`

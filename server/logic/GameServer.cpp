@@ -327,9 +327,13 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 
 void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 {
-	if (PlayerSession* playerSession = sessions_.Find(session->Id()); playerSession && playerSession->roomId != 0)
+	if (PlayerSession* playerSession = sessions_.Find(session->Id()))
 	{
-		LeaveRoom(*playerSession); // 방장이면 일단 해산, 아니면 남은 사람에게 RoomUpdate.
+		if (playerSession->roomId != 0)
+		{
+			LeaveRoom(*playerSession); // 방장이면 일단 해산, 아니면 남은 사람에게 RoomUpdate.
+		}
+		KickFromTown(*playerSession, KickReason::Disconnected); // 마을에 있던 클라가 끊기면 게임 연결도 끊는다.
 	}
 
 	if (DediInfo* dedi = dedis_.Find(session->Id()))
@@ -522,6 +526,7 @@ void GameServer::HandleLogin(const std::shared_ptr<ISession>& session, const nlo
 					spdlog::info("[Logic] account {} duplicate login: kick session {} (new session {})", info.accountId, oldSessionId, sessionId);
 					// 방에서는 지금 바로 뺀다. OnDisconnected까지 기다리면 새 세션이 같은 캐릭터로 방에 들어가 두 번 들어갈 수 있다.
 					LeaveRoom(*old);
+					KickFromTown(*old, KickReason::DuplicateLogin); // 마을도 지금 바로. 다른 캐릭터로 들어오면 데디의 CharacterId 중복 검사에 안 걸린다.
 					old->state = LoginState::Connected;
 					DisconnectSession(*old);
 				}
@@ -1521,6 +1526,24 @@ void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason
 		SendJson(*playerSession.session, PacketId::S2C_TownEnterFailed, { {"reason",reason} });
 	}
 
+}
+
+void GameServer::KickFromTown(PlayerSession& playerSession, KickReason reason)
+{
+	if (playerSession.location != PlayerLocation::TownPending && playerSession.location != PlayerLocation::InTown)
+	{
+		return;
+	}
+
+	const uint64_t characterId = playerSession.character.characterId;
+	PlayerSession* townSession = sessions_.Find(playerSession.townDediSessionId);
+	if (townSession && !townSession->disconnecting)
+	{
+		// TownPending이어도 보낸다: 데디는 아직 안 쓴 티켓을 지운다. 같은 연결이라 ExpectPlayer보다 늦게 도착한다.
+		SendJson(*townSession->session, PacketId::S2D_Kick, { {"characterId",characterId},{"reason",reason} });
+	}
+	spdlog::info("[Town] session {} character {} kicked from town reason={}", playerSession.session->Id(), characterId, static_cast<int>(reason));
+	ClearTown(playerSession);
 }
 
 PlayerSession* GameServer::FindTownPlayer(uint64_t dediSessionId, uint64_t characterId)
