@@ -3,6 +3,7 @@
 #include "SessionManager.h"
 #include "RoomManager.h"
 #include "DediManager.h"
+#include "DediLauncher.h"
 #include "db/DbConfig.h"
 
 #include <optional>
@@ -14,7 +15,11 @@ class IAccountStore;
 class GameServer :public INetworkHandler
 {
 public:
-	explicit GameServer(IAccountStore& store, GameConfig gameConfig) :store_(store), gameConfig_(std::move(gameConfig)) {}
+	explicit GameServer(IAccountStore& store, GameConfig gameConfig)
+		: store_(store)
+		, gameConfig_(std::move(gameConfig))
+		, launcher_(gameConfig_.raidLauncher, gameConfig_.dediKey)
+	{}
 
 	void OnConnected(std::shared_ptr<ISession> session) override;
 	void OnPacket(std::shared_ptr<ISession> session, PacketId id, std::vector<uint8_t> body) override;
@@ -60,6 +65,8 @@ private:
 
 	// 방,데디를 시작 상태로 묶는다. 두 링크(room.dediSessionId, dedi.roomId)는 여기와 ResetStart에서만 바꾼다.
 	void BeginStart(Room& room, DediInfo& dedi);
+	// 방과 데디를 묶고(BeginStart) S2D_Allocate를 보낸다. HandleStartRaid와 HandleDediRegister에서 공용.
+	void AllocateRaidToDedi(Room& room, DediInfo& dedi, ISession& dediSession);
 	// 링크를 끊고 방을 Waiting으로. 데디 state는 건드리지 않는다 (호출하는 쪽이 정한다).
 	void ResetStart(Room& room);
 	// 시작 처리 취소 (Starting에서만). notifyDedi는 S2D_Cancel 전송만 정하고, 데디가 살아 있으면 Idle·링크 해제는 항상.
@@ -85,6 +92,8 @@ private:
 	IAccountStore& store_;
 
 	GameConfig gameConfig_;		// dediKey가 nullopt면 데디 등록 전부 거절.
+
+	DediLauncher launcher_;		// 레이드 데디 자동 실행기 (config.raidLauncher.exePath가 있을 때만 활성).
 
 	DediManager dedis_;
 

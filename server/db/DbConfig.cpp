@@ -93,5 +93,61 @@ GameConfig LoadGameConfig(const std::string& path)
 
 	spdlog::info("[GameConfig] minMembersToStart={}", gameConfig.minMembersToStart);
 
+	// raidLauncher (선택. exePath가 있으면 레이드 시작 시 데디 자동 실행).
+	if (auto launcher = json.find("raidLauncher"); launcher != json.end() && launcher->is_object())
+	{
+		auto& raidConfig = gameConfig.raidLauncher;
+		if (auto it = launcher->find("exePath"); it != launcher->end() && it->is_string())
+		{
+			raidConfig.exePath = it->get<std::string>();
+		}
+		if (auto it = launcher->find("mapPath"); it != launcher->end() && it->is_string() && !it->get_ref<const std::string&>().empty())
+		{
+			raidConfig.mapPath = it->get<std::string>();
+		}
+		if (auto it = launcher->find("publicIp"); it != launcher->end() && it->is_string() && !it->get_ref<const std::string&>().empty())
+		{
+			raidConfig.publicIp = it->get<std::string>();
+		}
+		if (auto it = launcher->find("matchServerAddr"); it != launcher->end() && it->is_string() && !it->get_ref<const std::string&>().empty())
+		{
+			raidConfig.matchServerAddr = it->get<std::string>();
+		}
+		if (auto it = launcher->find("portMin"); it != launcher->end() && it->is_number_unsigned())
+		{
+			const uint64_t val = it->get<uint64_t>();
+			if (val >= 1024 && val <= 65535) raidConfig.portMin = static_cast<uint16_t>(val);
+		}
+		if (auto it = launcher->find("portMax"); it != launcher->end() && it->is_number_unsigned())
+		{
+			const uint64_t val = it->get<uint64_t>();
+			if (val >= 1024 && val <= 65535) raidConfig.portMax = static_cast<uint16_t>(val);
+		}
+		if (raidConfig.portMin > raidConfig.portMax)
+		{
+			spdlog::warn("[GameConfig] raidLauncher portMin({}) > portMax({}), swap", raidConfig.portMin, raidConfig.portMax);
+			std::swap(raidConfig.portMin, raidConfig.portMax);
+		}
+		if (auto it = launcher->find("maxInstances"); it != launcher->end() && it->is_number_unsigned() && it->get<uint64_t>() >= 1)
+		{
+			raidConfig.maxInstances = static_cast<uint32_t>(it->get<uint64_t>());
+		}
+		if (auto it = launcher->find("bootTimeoutSec"); it != launcher->end() && it->is_number_unsigned() && it->get<uint64_t>() >= 5)
+		{
+			raidConfig.bootTimeoutSec = static_cast<uint32_t>(it->get<uint64_t>());
+		}
+	}
+
+	if (gameConfig.raidLauncher.Enabled())
+	{
+		const auto& raidConfig = gameConfig.raidLauncher;
+		spdlog::info("[GameConfig] raidLauncher enabled: exe={} ports={}-{} max={} bootTimeout={}s",
+			raidConfig.exePath, raidConfig.portMin, raidConfig.portMax, raidConfig.maxInstances, raidConfig.bootTimeoutSec);
+	}
+	else
+	{
+		spdlog::info("[GameConfig] raidLauncher disabled (no exePath)");
+	}
+
 	return gameConfig;
 }

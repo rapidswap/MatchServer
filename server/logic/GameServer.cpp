@@ -340,6 +340,8 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 	{
 		spdlog::info("[Dedi] serverId={} role={} removed", dedi->serverId,ToString(dedi->role));
 
+		const uint16_t dediPort = dedi->port;
+
 		if (dedi->role == DediRole::Town)
 		{
 			ReleaseTownPlayers(session->Id());
@@ -349,6 +351,12 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 			ReleaseDediRoom(*dedi); // 방을 먼저 정리해야 링크가 남지 않는다.
 		}
 		dedis_.Remove(session->Id());
+
+		// 실행기가 띄운 레이드 데디라면 멈춘 프로세스 정리 및 포트 반납.
+		if (launcher_.IsManaged(dediPort))
+		{
+			launcher_.Stop(dediPort);
+		}
 	}
 
 	sessions_.Remove(session->Id());
@@ -396,10 +404,35 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 		}
 	}
 
+	// 실행기가 띄운 데디 중 이미 종료된 프로세스 수거 (부팅 중 크래시 즉시 감지).
+	for (uint16_t exitedPort : launcher_.PollExited())
+	{
+		uint64_t failedRoomId = 0;
+		rooms_.ForEach([&](Room& room)
+			{
+				if (room.state == RoomState::Starting && room.dediSessionId == 0 && room.launchingPort == exitedPort)
+				{
+					failedRoomId = room.roomId;
+				}
+			});
+
+		if (failedRoomId != 0)
+		{
+			if (Room* room = rooms_.Find(failedRoomId); room && room->state == RoomState::Starting)
+			{
+				spdlog::warn("[Raid] room {} raid dedi exited during boot (port={})", room->roomId, exitedPort);
+				room->launchingPort = 0;
+				CancelStart(*room, CancelReason::ServerFailed, false);
+			}
+		}
+	}
+
 	// 레이드 시작 타임아웃 (E4). 다른 프로세스를 기다리는 상태에는 서버 쪽 시간 제한이 있어야 한다.
+	const auto bootTimeout = std::chrono::seconds(launcher_.BootTimeoutSec());
 	constexpr auto kAckTimeout = std::chrono::seconds(5);
 	constexpr auto kArrivalTimeout = std::chrono::seconds(70); // startedAt부터. 티켓 30초 + 로딩 여유.
 
+	std::vector<uint64_t> bootTimeoutRooms;
 	std::vector<uint64_t> ackTimeoutDedis;
 	std::vector<uint64_t> arrivalTimeoutRooms;
 	rooms_.ForEach([&](Room& room)
@@ -409,7 +442,14 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 				return;
 			}
 
-			if (!room.acked && now - room.startedAt >= kAckTimeout)
+			if (room.dediSessionId == 0)
+			{
+				if (now - room.startedAt >= bootTimeout)
+				{
+					bootTimeoutRooms.push_back(room.roomId);
+				}
+			}
+			else if (!room.acked && now - room.startedAt >= kAckTimeout)
 			{
 				ackTimeoutDedis.push_back(room.dediSessionId);
 			}
@@ -418,6 +458,16 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 				arrivalTimeoutRooms.push_back(room.roomId);
 			}
 		});
+
+	// 부팅 타임아웃 -> CancelStart 안에서 launchingPort 프로세스 종료 + 포트 반납.
+	for (uint64_t roomId : bootTimeoutRooms)
+	{
+		if (Room* room = rooms_.Find(roomId); room && room->state == RoomState::Starting && room->dediSessionId == 0)
+		{
+			spdlog::warn("[Raid] room {} raid dedi boot timeout (port={})", room->roomId, room->launchingPort);
+			CancelStart(*room, CancelReason::ServerFailed, false);
+		}
+	}
 
 	// Ack 5초 초과 → 멈춘 데디. 끊기만 하고 방 정리는 OnDisconnected(E6)에서 한 번에.
 	for (uint64_t dediSessionId : ackTimeoutDedis)
@@ -897,37 +947,51 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 			const PlayerSession* candidateSession = sessions_.Find(candidate.sessionId);
 			return !candidateSession || !candidateSession->disconnecting; // 세션이 없으면 아래에서 ServerError로 잡는다.
 		});
-	if (!dedi)
+
+	if (dedi)
 	{
-		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::NoServerAvailable} });
+		PlayerSession* dediSession = sessions_.Find(dedi->sessionId);
+		if (!dediSession)
+		{
+			spdlog::error("[Raid] dedi serverId={} session {} not found", dedi->serverId, dedi->sessionId);
+			SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::ServerError} });
+			return;
+		}
+
+		AllocateRaidToDedi(*room, *dedi, *dediSession->session);
+		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
+		BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
 		return;
 	}
 
-	PlayerSession* dediSession = sessions_.Find(dedi->sessionId);
-	if (!dediSession)
+
+	// Idle 데디가 없으면 실행기로 레이드 데디를 동적 실행한다 (DESIGN 4-1 4차).
+	if (!launcher_.Enabled())
 	{
-		// DediManager에는 있는데 SessionManager에 없다 == 코드 버그. BeginStart 전에 막아야 Starting에 안 갇힌다.
-		spdlog::error("[Raid] dedi serverId={} session {} not found", dedi->serverId, dedi->sessionId);
-		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::ServerError} });
+		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::NoServerAvailable} });
 		return;
 	}
 
-	BeginStart(*room, *dedi);
-	spdlog::info("[Raid] room {} start: matchId={} serverId={} members={}", room->roomId, room->matchId, dedi->serverId, room->members.size());
-
-	// 데디에게 할당 (티켓 포함) 티켓은 로그에 찍지 않는다.
-	nlohmann::json players = nlohmann::json::array();
-	for (const RoomMember& member : room->members)
+	const uint16_t port = launcher_.LaunchRaid();
+	if (port == 0)
 	{
-		players.push_back({ {"characterId", member.characterId}, {"ticket", room->tickets[member.characterId]},
-			{"name", member.name}, {"classId", member.classId} });
+		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::NoServerAvailable} });
+		return;
 	}
 
-	SendJson(*dediSession->session, PacketId::S2D_Allocate,
-		{ {"matchId", room->matchId}, {"expireSec", kTicketExpireSec}, {"players", std::move(players)} });
+	room->state = RoomState::Starting;
+	room->launchingPort = port;
+	room->startedAt = std::chrono::steady_clock::now();
+	room->matchId = 0;
+	room->dediSessionId = 0;
+	room->acked = false;
+	room->tickets.clear();
 
-	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::Ok} });
-	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} }, session->Id()); // 방장은 Result로 안다.
+	spdlog::info("[Raid] room {} launching raid dedi on port={} (members={})",
+		room->roomId, port, room->members.size());
+
+	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
 }
 
 void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)
@@ -1066,11 +1130,30 @@ void GameServer::HandleDediRegister(const std::shared_ptr<ISession>& session, Pl
 
 	// 3. 상태 바꾸고 등록, Ack.
 	playerSession.state = LoginState::Dedi;
-	const DediInfo& added = dedis_.Add(std::move(info));
+	DediInfo& added = dedis_.Add(std::move(info));
 
 	spdlog::info("[Dedi] session {} registered serverId={} role={} world={} port={} build={}",
 		session->Id(), added.serverId, ToString(added.role), added.worldId, added.port, added.build);
 	SendJson(*session, PacketId::S2D_RegisterAck, { {"serverId",added.serverId} });
+
+	// 4. 이 포트의 레이드 데디 부팅을 기다리던 방이 있으면 즉시 할당.
+	if (added.role == DediRole::Raid)
+	{
+		Room* waitingRoom = nullptr;
+		rooms_.ForEach([&](Room& room)
+			{
+				if (!waitingRoom && room.state == RoomState::Starting && room.dediSessionId == 0 && room.launchingPort == added.port)
+				{
+					waitingRoom = &room;
+				}
+			});
+
+		if (waitingRoom)
+		{
+			waitingRoom->launchingPort = 0;
+			AllocateRaidToDedi(*waitingRoom, added, *session);
+		}
+	}
 }
 
 void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
@@ -1132,6 +1215,13 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 		}
 		dedi->state = DediState::Idle;
 		dedi->roomId = 0; // 방을 못 찾았어도 데디는 풀어 준다.
+
+		// 실행기가 띄운 데디는 1회용: 다음 판이 깨끗한 맵에서 시작하도록 종료하고 포트 반납.
+		if (launcher_.IsManaged(dedi->port))
+		{
+			launcher_.Stop(dedi->port);
+			DisconnectSession(playerSession);
+		}
 	}
 
 	dedi->players = static_cast<uint32_t>(players);
@@ -1412,6 +1502,24 @@ void GameServer::BeginStart(Room& room, DediInfo& dedi)
 	dedi.roomId = room.roomId;
 }
 
+void GameServer::AllocateRaidToDedi(Room& room, DediInfo& dedi, ISession& dediSession)
+{
+	BeginStart(room, dedi);
+	spdlog::info("[Raid] room {} start: matchId={} serverId={} members={}",
+		room.roomId, room.matchId, dedi.serverId, room.members.size());
+
+	// 데디에게 할당 (티켓 포함). 티켓은 로그에 찍지 않는다.
+	nlohmann::json players = nlohmann::json::array();
+	for (const RoomMember& member : room.members)
+	{
+		players.push_back({ {"characterId", member.characterId}, {"ticket", room.tickets[member.characterId]},
+			{"name", member.name}, {"classId", member.classId} });
+	}
+
+	SendJson(dediSession, PacketId::S2D_Allocate,
+		{ {"matchId", room.matchId}, {"expireSec", kTicketExpireSec}, {"players", std::move(players)} });
+}
+
 void GameServer::ResetStart(Room& room)
 {
 	// 역링크는 이 방을 가리킬 때만 지운다 (이미 다른 방에 묶인 데디를 풀면 안 된다).
@@ -1426,6 +1534,7 @@ void GameServer::ResetStart(Room& room)
 	room.state = RoomState::Waiting;
 	room.matchId = 0;
 	room.dediSessionId = 0;
+	room.launchingPort = 0;
 	room.acked = false;
 	room.tickets.clear();
 }
@@ -1438,6 +1547,12 @@ void GameServer::CancelStart(Room& room, CancelReason reason, bool notifyDedi)
 	}
 
 	const uint64_t matchId = room.matchId;
+	const uint16_t launchingPort = room.launchingPort;
+
+	if (launchingPort != 0)
+	{
+		launcher_.Stop(launchingPort);
+	}
 
 	if (DediInfo* dedi = dedis_.Find(room.dediSessionId); dedi && dedi->roomId == room.roomId)
 	{
