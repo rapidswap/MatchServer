@@ -50,6 +50,7 @@ private:
 	void HandleDediStatus(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 
 	void HandleDediAllocateAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	void HandleDediResult(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 
 	void HandleEnterTown(const std::shared_ptr<ISession>& session);
 	void HandleTownEnterFailed(const std::shared_ptr<ISession>& session);

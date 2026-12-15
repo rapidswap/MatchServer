@@ -1015,6 +1015,7 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 		break;
 	}
 	case PacketId::D2S_Status:
+	case PacketId::D2S_Result:
 	case PacketId::D2S_AllocateAck:
 	case PacketId::D2S_ExpectAck:
 	case PacketId::D2S_PlayerJoined:
@@ -1052,6 +1053,12 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	case PacketId::D2S_Status:
 	{
 		HandleDediStatus(session, playerSession, req);
+		break;
+	}
+
+	case PacketId::D2S_Result:
+	{
+		HandleDediResult(session, playerSession, req);
 		break;
 	}
 
@@ -1304,6 +1311,56 @@ void GameServer::HandleDediAllocateAck(const std::shared_ptr<ISession>& session,
 	spdlog::info("[Raid] room {} matchId={} acked, travel sent", room->roomId, matchId);
 }
 
+void GameServer::HandleDediResult(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = dedis_.Find(session->Id());
+	if (!dedi || dedi->role != DediRole::Raid)
+	{
+		spdlog::warn("[Raid] session {} sent D2S_Result but is not a raid dedi, disconnect", session->Id());
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	uint64_t matchId = 0;
+	uint64_t result = 0;		// 0=Cleared, 1=Failed, 2=Aborted(중단).
+
+	if (!GetUInt(req, "matchId", UINT64_MAX, matchId) || matchId == 0 || !GetUInt(req, "result", 10, result))
+	{
+		spdlog::warn("[Raid] serverId={} bad D2S_Result, disconnect", dedi->serverId);
+		DisconnectSession(playerSession);
+		return;
+	}
+
+	// 늦은,중복 결과는 무시한다.
+	Room* room = (dedi->roomId != 0) ? rooms_.Find(dedi->roomId) : nullptr;
+	if (!room || room->dediSessionId != dedi->sessionId || room->matchId != matchId || room->state != RoomState::InGame)
+	{
+		spdlog::info("[Raid] serverId={} stale D2S_Result matchId={}, ignore", dedi->serverId, matchId);
+		return;
+	}
+
+	// 방 상태만 Waiting으로 돌려 파티를 유지한다. 데디 state는 InGame 유지 (전원 퇴장 시 Idle 보고로 자동 종료).
+	spdlog::info("[Raid] room {} matchId={} result={} -> room waiting (party kept)", room->roomId, matchId, result);
+	ResetStart(*room);
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
+
+	// 중단(Aborted=2)이면 파티원 전원을 다 함께 마을로 복귀시킨다.
+	// 클리어(Cleared=0)이면 L_Raid에서 대기 후 각자 나가기 버튼(C2S_LeaveRaid)으로 복귀.
+	constexpr uint64_t kResultAborted = 2;
+	if (result == kResultAborted)
+	{
+		for (const RoomMember& member : room->members)
+		{
+			if (PlayerSession* memberSession = sessions_.Find(member.sessionId); memberSession && !memberSession->disconnecting && memberSession->location == PlayerLocation::InRaid)
+			{
+				ClearTown(*memberSession);
+				SendToTown(*memberSession, PlayerLocation::InRaid);
+			}
+		}
+	}
+		
+}
+
 void GameServer::HandleEnterTown(const std::shared_ptr<ISession>& session)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
@@ -1348,18 +1405,18 @@ void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
 		return;
 	}
 
-	// 레이드 진행 중(InGame)에 개인이 나가는 경우면 방에서도 뺀다. 이미 Waiting(종료 후)이면 파티 유지.
+	// 레이드 진행 중(InGame)에는 각자 나갈 수 없다. 보스 처치/중단(D2S_Result)으로 Waiting이 된 뒤에만 가능.
 	if (playerSession->roomId != 0)
 	{
 		if (Room* room = rooms_.Find(playerSession->roomId);room && room->state == RoomState::InGame)
 		{
-			LeaveRoom(*playerSession);
-			SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::Ok} });
+			spdlog::warn("[Raid] session {} leave raid rejected: room {} still in game", session->Id(), room->roomId);
+			SendJson(*session, PacketId::S2C_TownEnterFailed, { {"result",RoomResult::InvalidRequest} });
+			return;
 		}
 	}
 
-	// 각자 자기 worldId의 마을 데디로 복귀 (S2D_ExpectPlayer -> D2S_ExpectAck -> S2C_TravelToTown).
-	// 마을 데디 무응답/실패 시 InRaid로 롤백해 레이드에 갇히지 않고 재시도할 수 있게 한다.
+	// 파티는 유지한 채 각자 자기 worldId의 마을 데디로 복귀, 실패 시 InRaid 롤백.
 	ClearTown(*playerSession);
 	SendToTown(*playerSession, PlayerLocation::InRaid);
 }
@@ -1518,7 +1575,31 @@ void GameServer::LeaveRoom(PlayerSession& playerSession)
 		{
 			return member.sessionId == sessionId;
 		});
-	spdlog::info("[Logic] session {} left room {} ({} left)", sessionId, roomId, room->members.size());
+
+
+	// 마지막 멤버가 나가면 방 파괴 (InGame 중이면 데디 링크만 끊고, 데디는 전원 퇴장 시 스스로 종료).
+	if (room->members.empty())
+	{
+		if (room->state == RoomState::InGame)
+		{
+			ResetStart(*room);
+		}
+		spdlog::info("[Logic] room {} closed (last member session {} left)", roomId, sessionId);
+		rooms_.Remove(roomId); // 여기서부터 room은 무효.
+		return;
+	}
+
+
+	// 방장이 나갔고 남은 멤버가 있으면 다음 멤버에게 방장 위임
+	if (room->hostSessionId == sessionId)
+	{
+		room->hostSessionId = room->members.front().sessionId;
+		spdlog::info("[Logic] room {} host delegated to session {} ({} left)", roomId, room->hostSessionId, room->members.size());
+	}
+	else
+	{
+		spdlog::info("[Logic] session {} left room {} ({} left)", sessionId, roomId, room->members.size());
+	}
 
 	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
 }
