@@ -44,7 +44,8 @@ struct PlayerSession
 	CharacterInfo character;								// characterId == 0 이면 아직 안 고름.
 	std::chrono::steady_clock::time_point connectedAt;		// 로그인 타임아웃 기준 (Add에서 기록)
 	bool disconnecting = false;								// Disconnect 호출 후 OnDisconnected 전까지 후속 패킷 차단.
-	PlayerLocation location = PlayerLocation::None;			
+	PlayerLocation location = PlayerLocation::None;
+	PlayerLocation townFallbackLocation = PlayerLocation::None; // 마을 이동 실패 시 되돌아갈 위치 (캐릭선택=None, 레이드=InRaid).
 	uint64_t townDediSessionId = 0;							// TownPending, InTown일 때의 마을 데디, 0이면 없음.
 	bool townAcked = false;									// 마을 데디가 티켓 저장을 확인함 (TravelToTown 보냄).
 	std::chrono::steady_clock::time_point townSentAt;		// ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToTown 보낸 시각.

@@ -7,9 +7,41 @@
 #include "db/PasswordHasher.h"
 #include "db/MySqlAccountStore.h"
 #include <mysql/mysql.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace
+{
+	// Windows 콘솔을 실수로 클릭했을 때 빠른 편집 모드(QuickEdit)로 서버 출력이 멈추는 현상을 막는다.
+	void DisableConsoleQuickEdit()
+	{
+#ifdef _WIN32
+		HANDLE hInput = GetStdHandle(STD_INPUT_HANDLE);
+		if (hInput == INVALID_HANDLE_VALUE || hInput == nullptr)
+		{
+			return;
+		}
+		DWORD mode = 0;
+		if (GetConsoleMode(hInput, &mode))
+		{
+			mode &= ~ENABLE_QUICK_EDIT_MODE;
+			mode |= ENABLE_EXTENDED_FLAGS;
+			SetConsoleMode(hInput, mode);
+		}
+#endif
+	}
+}
 
 int main()
 {
+	DisableConsoleQuickEdit();
 	spdlog::set_pattern("[%H:%M:%S.%e] [%^%l%$] [t%t] %v");
 
 	// 스레드가 생기기 전에 한 번, mysql_init이 자도응로 해주긴 한지만 그건 스레드가 안전하지 않다.

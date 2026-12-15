@@ -172,6 +172,7 @@ namespace
 	void ClearTown(PlayerSession& playerSession)
 	{
 		playerSession.location = PlayerLocation::None;
+		playerSession.townFallbackLocation = PlayerLocation::None;
 		playerSession.townDediSessionId = 0;
 		playerSession.townAcked = false;
 		playerSession.townTicket.clear();
@@ -1325,7 +1326,9 @@ void GameServer::HandleTownEnterFailed(const std::shared_ptr<ISession>& session)
 	}
 
 	spdlog::info("[Town] session {} character {} reported travel failure", session->Id(), playerSession->character.characterId);
+	const PlayerLocation fallback = playerSession->townFallbackLocation;
 	ClearTown(*playerSession); // 클라가 보낸 보고라 응답하지 않는다.
+	playerSession->location = fallback; // 레이드 복귀 실패였으면 InRaid로 롤백해 재시도 가능하게 한다.
 }
 
 void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
@@ -1335,6 +1338,12 @@ void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
 	// 레이드 중(InRaid)인 플레이어만 마을 복귀를 요청할 수 있다.
 	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->location != PlayerLocation::InRaid)
 	{
+		if (playerSession)
+		{
+			spdlog::warn("[Raid] session {} leave raid rejected: state={} char={} roomId={} location={}",
+				session->Id(), static_cast<int>(playerSession->state), playerSession->character.characterId,
+				playerSession->roomId, static_cast<int>(playerSession->location));
+		}
 		SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason",TownEnterFailReason::InvalidRequest} });
 		return;
 	}
@@ -1350,8 +1359,9 @@ void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
 	}
 
 	// 각자 자기 worldId의 마을 데디로 복귀 (S2D_ExpectPlayer -> D2S_ExpectAck -> S2C_TravelToTown).
+	// 마을 데디 무응답/실패 시 InRaid로 롤백해 레이드에 갇히지 않고 재시도할 수 있게 한다.
 	ClearTown(*playerSession);
-	SendToTown(*playerSession);
+	SendToTown(*playerSession, PlayerLocation::InRaid);
 }
 
 void GameServer::HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
@@ -1422,6 +1432,7 @@ void GameServer::HandleDediPlayerJoined(const std::shared_ptr<ISession>& session
 	}
 
 	player->location = PlayerLocation::InTown;
+	player->townFallbackLocation = PlayerLocation::None;
 	spdlog::info("[Town] session {} character {} in town serverId {}", player->session->Id(), characterId, dedi->serverId);
 }
 
@@ -1656,8 +1667,10 @@ void GameServer::ReleaseDediRoom(DediInfo& dedi)
 	}
 }
 
-void GameServer::SendToTown(PlayerSession& playerSession)
+void GameServer::SendToTown(PlayerSession& playerSession, PlayerLocation fallbackLocation)
 {
+	playerSession.townFallbackLocation = fallbackLocation;
+
 	DediInfo* town = dedis_.FindTown(playerSession.worldId, [this](const DediInfo& dedi)
 		{
 			const PlayerSession* dediSession = sessions_.Find(dedi.sessionId);
@@ -1689,7 +1702,9 @@ void GameServer::SendToTown(PlayerSession& playerSession)
 void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason)
 {
 	spdlog::info("[Town] session {} character {} town enter failed reason={}", playerSession.session->Id(), playerSession.character.characterId, static_cast<int>(reason));
+	const PlayerLocation fallback = playerSession.townFallbackLocation;
 	ClearTown(playerSession);
+	playerSession.location = fallback; // 레이드에서 출발했으면 InRaid로 롤백해 재시도 가능하게 한다.
 	if (!playerSession.disconnecting)
 	{
 		SendJson(*playerSession.session, PacketId::S2C_TownEnterFailed, { {"reason",reason} });

@@ -76,8 +76,8 @@ private:
 	// 데디에 묶인 방 정리 (데디 끊김 E6). Starting이면 취소, InGame이면 1차 임시로 Waiting 복귀.
 	void ReleaseDediRoom(DediInfo& dedi);
 
-	// 마을로 보내는 공용 처리 (C2S_EnterTown, 레이드 종료 둘 다 여기로).
-	void SendToTown(PlayerSession& playerSession);
+	// 마을로 보내는 공용 처리 (C2S_EnterTown, 레이드 복귀 둘 다 여기로). 실패 시 fallbackLocation으로 롤백.
+	void SendToTown(PlayerSession& playerSession, PlayerLocation fallbackLocation = PlayerLocation::None);
 	// 마을 입장 실패: 위치를 None으로 되돌리고 클라에 TownEnterFailed.
 	void FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason);
 	// 이 마을 데디로 가는 중이거나 그 안에 있는 캐릭터의 세션. 없으면 nullptr.
