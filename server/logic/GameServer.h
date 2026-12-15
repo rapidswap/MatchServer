@@ -53,6 +53,7 @@ private:
 
 	void HandleEnterTown(const std::shared_ptr<ISession>& session);
 	void HandleTownEnterFailed(const std::shared_ptr<ISession>& session);
+	void HandleLeaveRaid(const std::shared_ptr<ISession>& session);
 
 	void HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 	void HandleDediPlayerJoined(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);

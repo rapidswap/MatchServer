@@ -319,6 +319,12 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_LeaveRaid:
+	{
+		HandleLeaveRaid(session);
+		break;
+	}
+
 	default:
 		spdlog::warn("[Logic] session {} unknown packet id={}", session->Id(), static_cast<uint16_t>(id));
 		break;
@@ -1285,6 +1291,9 @@ void GameServer::HandleDediAllocateAck(const std::shared_ptr<ISession>& session,
 		{
 			continue; // 끊긴(끊기는) 멤버는 OnDisconnected → LeaveRoom에서 시작 취소(MemberLeft)로 처리된다.
 		}
+		
+		ClearTown(*memberSession);
+		memberSession->location = PlayerLocation::InRaid;
 
 		SendJson(*memberSession->session, PacketId::S2C_TravelToRaid,
 			{ {"address", address}, {"ticket", ticket->second}, {"matchId", matchId} });
@@ -1317,6 +1326,32 @@ void GameServer::HandleTownEnterFailed(const std::shared_ptr<ISession>& session)
 
 	spdlog::info("[Town] session {} character {} reported travel failure", session->Id(), playerSession->character.characterId);
 	ClearTown(*playerSession); // 클라가 보낸 보고라 응답하지 않는다.
+}
+
+void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+
+	// 레이드 중(InRaid)인 플레이어만 마을 복귀를 요청할 수 있다.
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->location != PlayerLocation::InRaid)
+	{
+		SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason",TownEnterFailReason::InvalidRequest} });
+		return;
+	}
+
+	// 레이드 진행 중(InGame)에 개인이 나가는 경우면 방에서도 뺀다. 이미 Waiting(종료 후)이면 파티 유지.
+	if (playerSession->roomId != 0)
+	{
+		if (Room* room = rooms_.Find(playerSession->roomId);room && room->state == RoomState::InGame)
+		{
+			LeaveRoom(*playerSession);
+			SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::Ok} });
+		}
+	}
+
+	// 각자 자기 worldId의 마을 데디로 복귀 (S2D_ExpectPlayer -> D2S_ExpectAck -> S2C_TravelToTown).
+	ClearTown(*playerSession);
+	SendToTown(*playerSession);
 }
 
 void GameServer::HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
@@ -1575,11 +1610,21 @@ void GameServer::CancelStart(Room& room, CancelReason reason, bool notifyDedi)
 		dedi->state = DediState::Idle; // 살아 있으면 다시 할당 가능. 끊기는 중이면 곧 Remove된다.
 	}
 
+	// TravelToRaid 이후 취소 (PlayerMissing 등)이면 InRaid로 바뀐 멤버 위치를 되돌린다.
+	for (const RoomMember& member : room.members)
+	{
+		if (PlayerSession* memberSession = sessions_.Find(member.sessionId); memberSession && memberSession->location == PlayerLocation::InRaid)
+		{
+			memberSession->location = PlayerLocation::None;
+		}
+	}
+
 	ResetStart(room);
 	spdlog::info("[Raid] room {} matchId={} start cancelled (reason={})", room.roomId, matchId, static_cast<int>(reason));
 
 	BroadcastRoom(room, PacketId::S2C_StartCancelled, { {"reason", reason} });
 	BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} }); // state가 Waiting으로 돌아왔음을 알린다.
+
 }
 
 void GameServer::ReleaseDediRoom(DediInfo& dedi)
