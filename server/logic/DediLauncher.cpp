@@ -120,11 +120,13 @@ uint16_t DediLauncher::LaunchRaid()
 
 	STARTUPINFOW si{};
 	si.cb = sizeof(si);
+	si.dwFlags = STARTF_USESHOWWINDOW;
+	si.wShowWindow = SW_SHOWNORMAL;
 	PROCESS_INFORMATION pi{};
 	
 	// CREATE_SUSPENDED로 띄운 뒤 Job Object에 묶고 ResumeThread한다.
-	// CREATE_NEW_CONSOLE: 데디 로그 창을 별도 콘솔로 띄워 디버깅하기 쉽게 한다.
-	const DWORD flags = CREATE_SUSPENDED | CREATE_NEW_CONSOLE;
+	// DETACHED_PROCESS: 부모(MatchServer) 콘솔에서 분리해 언리얼 -log가 자체 로그 창을 띄우게 한다.
+	const DWORD flags = CREATE_SUSPENDED | DETACHED_PROCESS;
 	const BOOL ok = CreateProcessW(
 		nullptr,
 		cmdLine.data(),
