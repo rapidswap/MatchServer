@@ -288,7 +288,7 @@ sequenceDiagram
 | 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 완료 (EK PR 42 `5eee86ef`) |
 | 4 | 언리얼 클라 이동·실패 처리 | 완료 (EK PR 43 `51eaa87e`) |
 | 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 완료 (아래 "단계 5 결정") |
-| 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 예정 |
+| 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 완료 `6933a85`, `3ee3371` (InGame 중 개인 나가기 거절, 결과 후 방 Waiting·파티 유지, Aborted면 전원 복귀. 언리얼은 Cleared만 보고, Failed·Aborted 보고는 후속) |
 
 #### 단계 5 결정: 마을 킥 (2026-12-11)
 - 버그: 같은 계정이 다른 곳에서 로그인하면 MatchServer는 옛 TCP만 끊었다. 마을 데디는 몰랐고, 데디의 중복 검사는 CharacterId만 봐서 같은 계정의 다른 캐릭터로 들어오면 두 캐릭터가 함께 마을에 남았다
