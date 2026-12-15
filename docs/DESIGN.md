@@ -91,7 +91,7 @@ CREATE TABLE accounts (
   → 끊김은 거절할 수 없고, 의도적 퇴장을 서버가 막으면 UI와 상태가 어긋난다. 대신 UI가 그동안 퇴장 버튼을 비활성화
 - Starting/InGame 방에 입장 요청은 거절 (`RoomResult::RoomInGame = 12`)
   → 할당된 티켓 수와 방 인원이 어긋나면 안 된다
-- 방장이 나가면 해산이 아니라 방장 위임 (다음 멤버에게). 해산은 마지막 사람이 나갈 때만 (3차, 기존 5-C 규칙 변경. 현재 코드는 방장이 나가면 방을 해산한다)
+- 방장이 나가면 해산이 아니라 방장 위임 (다음 멤버에게). 해산은 마지막 사람이 나갈 때만 (3차, 기존 5-C 규칙 변경. 2026-12-15 구현: 위임 대상은 `members.front()`, 입장 순서)
   → "방 유지"와 충돌한다. 레이드 중 방장이 튕겼다고 파티 전체가 흩어지면 안 된다
 - 레이드 중 한 명이 튕기면(데디가 감지 → `D2S_PlayerLeft`) 지금은 레이드 종료 → 전원 파티창으로 (`S2C_RaidEnded`)
   → 최종 목표(남은 사람 진행, 복귀 시 관전, 재시도 전 대기)는 재접속 티켓이 필요해서 나중에
@@ -223,11 +223,11 @@ RoomResult::RoomInGame=12
 | E2 `D2S_AllocateAck` | `dedi.roomId`의 방, `matchId` 일치, Starting·`!acked` (아니면 무시: 늦은·중복 Ack) | ok=false → `CancelStart(ServerFailed, false)` + 데디 Idle / ok=true → `acked`, 데디 WaitingForPlayers, 티켓 비움 | 멤버마다 `S2C_TravelToRaid{ip:port, 자기 티켓, matchId}` |
 | E3 `D2S_Status` | state=InGame, 방 Starting·acked | 방·데디 InGame | `RoomUpdate(InGame)` |
 | E4 `OnTick` | Starting·!acked·5초 / Starting·acked·70초 | 데디 Disconnect / `CancelStart(PlayersMissing, true)` | |
-| E5 멤버 이탈 (`LeaveRoom`) | 방 Starting | 빼기 **전에** `CancelStart(MemberLeft, true)` (방장도 취소 먼저, 해산은 그다음). InGame 이탈은 1차엔 그냥 뺀다 (Kick·종료는 3차) | |
+| E5 멤버 이탈 (`LeaveRoom`) | 방 Starting | 빼기 **전에** `CancelStart(MemberLeft, true)` (방장도 취소 먼저, 위임은 그다음). InGame 이탈은 1차엔 그냥 뺀다 (Kick·종료는 3차) | |
 | E6 데디 끊김 | 연결된 방이 Starting / InGame | `CancelStart(ServerFailed, false)` / 1차 임시: 방 Waiting + `RoomUpdate` (3차에 `RaidEnded`) → 그다음 `dedis_.Remove` | |
 | `C2S_JoinRoom` | 방이 Waiting 아님 | | `RoomInGame(12)` |
 | E7 레이드 종료 (1차 임시, 2026-12-06 추가) | 묶인 데디가 InGame에서 `D2S_Status(Idle)` | `ResetStart`, 데디 Idle·`roomId=0` (3차에 `D2S_Result`로 교체) | `RoomUpdate(Waiting)` |
-| 방장 해산 (InGame) | 방 InGame | `ResetStart`로 링크만 끊는다. 데디는 계속 InGame, 이후 보고 state가 그대로 반영 | |
+| 마지막 멤버 이탈 (InGame) | 방 InGame | `ResetStart`로 링크만 끊는다. 데디는 계속 InGame, 이후 보고 state가 그대로 반영 | |
 | 중복 로그인 킥 | 기존 세션이 방에 있음 | `OnDisconnected`를 기다리지 않고 즉시 `LeaveRoom` (같은 캐릭터가 방에 두 번 들어가는 틈 방지) | |
 
 `CancelStart(room, reason, notifyDedi)`: ① notifyDedi이고 데디가 살아 있으면 `S2D_Cancel{matchId}` ② 데디가 이 방에 묶였으면 notifyDedi와 상관없이 Idle·`roomId=0` ③ 방 Waiting, matchId·dediSessionId·acked·tickets 초기화 ④ 멤버 전원 `S2C_StartCancelled{reason}` + `RoomUpdate(Waiting)`

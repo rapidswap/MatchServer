@@ -338,7 +338,7 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 	{
 		if (playerSession->roomId != 0)
 		{
-			LeaveRoom(*playerSession); // 방장이면 일단 해산, 아니면 남은 사람에게 RoomUpdate.
+			LeaveRoom(*playerSession); // 방장이면 다음 멤버에게 위임, 마지막 멤버면 방 파괴. 남은 사람에게 RoomUpdate.
 		}
 		KickFromTown(*playerSession, KickReason::Disconnected); // 마을에 있던 클라가 끊기면 게임 연결도 끊는다.
 	}
@@ -1206,7 +1206,7 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 
 		dedi->state = newState;
 
-		// InGame 중 방장이 먼저 나가 방이 해산된(roomId == 0) 뒤 레이드가 끝나 Idle로 돌아온 경우에도
+		// InGame 중 마지막 멤버까지 나가 방이 사라진(roomId == 0) 뒤 레이드가 끝나 Idle로 돌아온 경우에도
 		// 실행기가 띄운 데디는 1회용이므로 종료하고 포트를 반납한다.
 		if (prevState == DediState::InGame && newState == DediState::Idle && launcher_.IsManaged(dedi->port))
 		{
@@ -1411,7 +1411,7 @@ void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
 		if (Room* room = rooms_.Find(playerSession->roomId);room && room->state == RoomState::InGame)
 		{
 			spdlog::warn("[Raid] session {} leave raid rejected: room {} still in game", session->Id(), room->roomId);
-			SendJson(*session, PacketId::S2C_TownEnterFailed, { {"result",RoomResult::InvalidRequest} });
+			SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason", TownEnterFailReason::InvalidRequest} });
 			return;
 		}
 	}
@@ -1537,38 +1537,11 @@ void GameServer::LeaveRoom(PlayerSession& playerSession)
 
 	const uint64_t sessionId = playerSession.session->Id();
 
-	// 시작 중 이탈 (E5): 빼기 전에 취소 먼저. 방장도 취소 후 해산 (데디 링크가 남지 않게).
+	// 시작 중 이탈 (E5): 빼기 전에 취소 먼저 (데디 링크가 남지 않게). 방장이어도 취소 후 아래에서 위임한다.
 	if (room->state == RoomState::Starting)
 	{
 		spdlog::info("[Raid] room {} matchId={} member session {} left while starting", roomId, room->matchId, sessionId);
 		CancelStart(*room, CancelReason::MemberLeft, true);
-	}
-
-	if (room->hostSessionId == sessionId)
-	{
-		// InGame 중 해산: 1차는 데디 링크만 끊는다 (데디는 게임을 계속하고, 끝나면 보고하는 Idle이 그대로 반영된다).
-		if (room->state == RoomState::InGame)
-		{
-			ResetStart(*room);
-		}
-
-		// 방장 퇴장 -> 해산 (방장 위임은 M1이후).
-		for (const RoomMember& member : room->members)
-		{
-			if (member.sessionId == sessionId)
-			{
-				continue;
-			}
-
-			if (PlayerSession* otherSession = sessions_.Find(member.sessionId))
-			{
-				otherSession->roomId = 0;
-				SendJson(*otherSession->session, PacketId::S2C_RoomClosed, { {"roomId",roomId} });
-			}
-		}
-		spdlog::info("[Logic] room {} closed (host session {} left)", roomId, sessionId);
-		rooms_.Remove(roomId); // 여기서부터 room은 무효. 아래에서 쓰면 안 된다.
-		return;
 	}
 
 	std::erase_if(room->members, [sessionId](const RoomMember& member)
