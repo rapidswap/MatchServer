@@ -1183,13 +1183,22 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 	// 묶인 데디는 InGame 신호(전원 도착)와, InGame 이후의 Idle(1차 임시 레이드 종료)만 받는다.
 	if (dedi->roomId == 0)
 	{
+		const DediState prevState = dedi->state;
 		const DediState newState = static_cast<DediState>(state);
-		if (newState != dedi->state)
+		if (newState != prevState)
 		{
-			spdlog::info("[Dedi] serverId={} state {} -> {}", dedi->serverId, static_cast<int>(dedi->state), state);
+			spdlog::info("[Dedi] serverId={} state {} -> {}", dedi->serverId, static_cast<int>(prevState), state);
 		}
 
 		dedi->state = newState;
+
+		// InGame 중 방장이 먼저 나가 방이 해산된(roomId == 0) 뒤 레이드가 끝나 Idle로 돌아온 경우에도
+		// 실행기가 띄운 데디는 1회용이므로 종료하고 포트를 반납한다.
+		if (prevState == DediState::InGame && newState == DediState::Idle && launcher_.IsManaged(dedi->port))
+		{
+			launcher_.Stop(dedi->port);
+			DisconnectSession(playerSession);
+		}
 	}
 	else if (static_cast<DediState>(state) == DediState::InGame && dedi->state == DediState::WaitingForPlayers)
 	{
