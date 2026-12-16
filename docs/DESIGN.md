@@ -54,7 +54,7 @@ CREATE TABLE accounts (
 데디 서버가 TCP 서버에 클라이언트처럼 접속해 연결을 유지한다.
 
 1. 데디 서버 시작 -> `D2S_Register` (instanceId, role, ip, port, build, key). role은 `raid`/`town` (4-2)
-2. 2초마다 `D2S_Status` (Idle/InGame, 인원). 하트비트 겸용, 6초 이상 없으면 죽은 서버로 제거
+2. 2초마다 `D2S_Status` (Idle/InGame, 인원, 레이드 전투 여부 `phase`). 하트비트 겸용, 6초 이상 없으면 죽은 서버로 제거
 3. 매칭 성사 -> TCP 서버가 빈 서버를 골라 `S2D_Allocate` (matchId, 플레이어별 1회용 티켓)를 데디 서버에 **먼저** 전달
 4. 동시에 클라에게 `서버 주소 + 본인 티켓` 전달 -> 클라가 `ClientTravel("IP:Port?Ticket=xxx")`
 5. 데디 서버 GameMode::PreLogin에서 받아둔 티켓과 대조, 없으면 입장 거부
@@ -166,7 +166,7 @@ CREATE TABLE accounts (
 |---|---|---|---|
 | 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role","worldId"(선택)}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음. worldId는 4-3 |
 | 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
-| 101 | `D2S_Status` | `{"state","players"}` | 2초마다, 하트비트 겸용 |
+| 101 | `D2S_Status` | `{"state","players","phase"}` | 2초마다, 하트비트 겸용. phase는 레이드 전투 중 1·정비소 0, 없으면 1 (2026-12-16) |
 | 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
 | 103 | `D2S_AllocateAck` | `{"matchId","ok"}` | C2 |
 | 203 | `S2D_Cancel` | `{"matchId"}` | 시작 처리 중 취소 |
@@ -227,6 +227,7 @@ RoomResult::RoomInGame=12
 | E6 데디 끊김 | 연결된 방이 Starting / InGame | `CancelStart(ServerFailed, false)` / 1차 임시: 방 Waiting + `RoomUpdate` (3차에 `RaidEnded`) → 그다음 `dedis_.Remove` | |
 | `C2S_JoinRoom` | 방이 Waiting 아님 | | `RoomInGame(12)` |
 | E7 레이드 종료 (1차 임시, 2026-12-06 추가) | 묶인 데디가 InGame에서 `D2S_Status(Idle)` | `ResetStart`, 데디 Idle·`roomId=0` (3차에 `D2S_Result`로 교체) | `RoomUpdate(Waiting)` |
+| E8 전투 여부 (2026-12-16 추가) | 묶인 데디의 `D2S_Status`, 방 InGame | `room.inCombat = (phase == 1)`. `ResetStart`에서 false | |
 | 마지막 멤버 이탈 (InGame) | 방 InGame | `ResetStart`로 링크만 끊는다. 데디는 계속 InGame, 이후 보고 state가 그대로 반영 | |
 | 중복 로그인 킥 | 기존 세션이 방에 있음 | `OnDisconnected`를 기다리지 않고 즉시 `LeaveRoom` (같은 캐릭터가 방에 두 번 들어가는 틈 방지) | |
 
@@ -288,7 +289,7 @@ sequenceDiagram
 | 3 | 언리얼 town 데디 (등록, ExpectPlayer 저장, PreLogin, 같은 CharacterId 중복 시 기존 접속 킥) | 완료 (EK PR 42 `5eee86ef`) |
 | 4 | 언리얼 클라 이동·실패 처리 | 완료 (EK PR 43 `51eaa87e`) |
 | 5 | `S2D_Kick` (중복 로그인, MatchServer TCP 끊김 → 마을에서 킥) | 완료 (아래 "단계 5 결정") |
-| 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 완료 `6933a85`, `3ee3371` (InGame 중 개인 나가기 거절, 결과 후 방 Waiting·파티 유지, Aborted면 전원 복귀. 언리얼은 Cleared만 보고, Failed·Aborted 보고는 후속) |
+| 6 | 레이드 → 마을 복귀 (`D2S_Result`, `C2S_LeaveRaid` → `SendToTown`) | 완료 `6933a85`, `3ee3371` (InGame 중 개인 나가기 거절 — 2026-12-16부터 전투 중(`inCombat`)일 때만 거절, 정비소에서는 허용(E8), 결과 후 방 Waiting·파티 유지, Aborted면 전원 복귀. 언리얼은 Cleared만 보고, Failed·Aborted 보고는 후속) |
 
 #### 단계 5 결정: 마을 킥 (2026-12-11)
 - 버그: 같은 계정이 다른 곳에서 로그인하면 MatchServer는 옛 TCP만 끊었다. 마을 데디는 몰랐고, 데디의 중복 검사는 CharacterId만 봐서 같은 계정의 다른 캐릭터로 들어오면 두 캐릭터가 함께 마을에 남았다

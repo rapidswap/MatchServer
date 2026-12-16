@@ -38,6 +38,7 @@ struct Room
 
 	std::chrono::steady_clock::time_point startedAt;	// Ack 5초·도착 70초 기준
 	bool acked = false;
+	bool inCombat = false;								// 레이드 데디가 보고한 전투 여부 (D2S_Status "phase"). InGame일 때만 의미. false(정비소)면 나가기 허용.
 	std::unordered_map<uint64_t, std::string> tickets;	// characterId -> ticket. Travel 보낸 뒤 비운다.
 };
 

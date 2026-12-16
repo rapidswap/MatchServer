@@ -1192,6 +1192,13 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 		return;
 	}
 
+	// 전투 여부 (EK ADR 0004). 필드가 없는 옛 데디는 전투 중으로 본다.
+	uint64_t phase = 1;
+	if (!GetUInt(req, "phase", 1, phase))
+	{
+		phase = 1;
+	}
+
 	// 할당 상태의 주인은 서버. 방에 묶인 데디의 보고 state는 덮어 쓰지 않는다.
 	// 데디 보고는 최대 2초 늦는다. Reserved 중 늦은 Idle을 받아들이면 같은 데디가 두 방에 할당 된다.
 	// 묶인 데디는 InGame 신호(전원 도착)와, InGame 이후의 Idle(1차 임시 레이드 종료)만 받는다.
@@ -1244,6 +1251,21 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 		{
 			launcher_.Stop(dedi->port);
 			DisconnectSession(playerSession);
+		}
+	}
+
+	// 방에 묶인 데디가 InGame 방의 전투 여부를 갱신한다. (위 Idle 분기에서 풀린 데디는 roomId==0이라 건너 뛴다.)
+	if (dedi->roomId != 0)
+	{
+		Room* room = rooms_.Find(dedi->roomId);
+		if (room && room->dediSessionId == dedi->sessionId && room->state == RoomState::InGame)
+		{
+			const bool inCombat = (phase == 1);
+			if (room->inCombat != inCombat)
+			{
+				spdlog::info("[Raid] room {} inCombat {} -> {}", room->roomId, room->inCombat, inCombat);
+				room->inCombat = inCombat;
+			}
 		}
 	}
 
@@ -1405,15 +1427,12 @@ void GameServer::HandleLeaveRaid(const std::shared_ptr<ISession>& session)
 		return;
 	}
 
-	// 레이드 진행 중(InGame)에는 각자 나갈 수 없다. 보스 처치/중단(D2S_Result)으로 Waiting이 된 뒤에만 가능.
-	if (playerSession->roomId != 0)
+	// 전투 중 (InGame + inCombat)에는 각자 나갈 수 없다. 정비소(inCombat=false)거나 결과 보고로 Waiting이 된 뒤에만 가능.
+	if (Room* room = rooms_.Find(playerSession->roomId); room && room->state == RoomState::InGame && room->inCombat)
 	{
-		if (Room* room = rooms_.Find(playerSession->roomId);room && room->state == RoomState::InGame)
-		{
-			spdlog::warn("[Raid] session {} leave raid rejected: room {} still in game", session->Id(), room->roomId);
-			SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason", TownEnterFailReason::InvalidRequest} });
-			return;
-		}
+		spdlog::warn("[Raid] session {} leave raid rejected: room {} in combat", session->Id(), room->roomId);
+		SendJson(*session, PacketId::S2C_TownEnterFailed, { {"reason",TownEnterFailReason::InvalidRequest} });
+		return;
 	}
 
 	// 파티는 유지한 채 각자 자기 worldId의 마을 데디로 복귀, 실패 시 InRaid 롤백.
@@ -1645,6 +1664,7 @@ void GameServer::ResetStart(Room& room)
 	room.dediSessionId = 0;
 	room.launchingPort = 0;
 	room.acked = false;
+	room.inCombat = false;
 	room.tickets.clear();
 }
 
