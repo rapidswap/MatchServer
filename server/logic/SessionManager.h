@@ -50,6 +50,7 @@ struct PlayerSession
 	bool townAcked = false;									// 마을 데디가 티켓 저장을 확인함 (TravelToTown 보냄).
 	std::chrono::steady_clock::time_point townSentAt;		// ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToTown 보낸 시각.
 	std::string townTicket;									// Ack 전까지만 보관, TravelToTown에 실어 보내고 지운다.
+	uint64_t raidDediSessionId = 0;							// InRaid일 때 들어간 레이드 데디. 클리어 후 방 링크가 지워져도 재입장할 곳.
 };
 
 class SessionManager

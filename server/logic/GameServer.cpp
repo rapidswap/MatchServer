@@ -74,7 +74,7 @@ namespace
 				{"classId", member.classId},
 				{"level", member.level},
 				{"worldId", member.worldId},
-				{"isHost", member.sessionId == room.hostSessionId}
+				{"isHost", member.sessionId != 0 && member.sessionId == room.hostSessionId} // 끊긴 멤버(sessionId 0)는 방장이 아니다
 				});
 		}
 
@@ -336,7 +336,8 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 {
 	if (PlayerSession* playerSession = sessions_.Find(session->Id()))
 	{
-		if (playerSession->roomId != 0)
+		// 레이드 중(InRaid)이면 자리를 남기고(재입장용), 아니면 방에서 뺀다.
+		if (playerSession->roomId != 0 && !KeepRaidMemberOnDisconnect(*playerSession))
 		{
 			LeaveRoom(*playerSession); // 방장이면 다음 멤버에게 위임, 마지막 멤버면 방 파괴. 남은 사람에게 RoomUpdate.
 		}
@@ -356,6 +357,7 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 		else
 		{
 			ReleaseDediRoom(*dedi); // 방을 먼저 정리해야 링크가 남지 않는다.
+			RemoveDisconnectedMembers(session->Id()); // 이 데디로 돌아갈 곳이 없어졌다.
 		}
 		dedis_.Remove(session->Id());
 
@@ -582,7 +584,11 @@ void GameServer::HandleLogin(const std::shared_ptr<ISession>& session, const nlo
 				{
 					spdlog::info("[Logic] account {} duplicate login: kick session {} (new session {})", info.accountId, oldSessionId, sessionId);
 					// 방에서는 지금 바로 뺀다. OnDisconnected까지 기다리면 새 세션이 같은 캐릭터로 방에 들어가 두 번 들어갈 수 있다.
-					LeaveRoom(*old);
+					// 단, 레이드 중이면 자리는 남긴다 (게임을 다시 켠 경우 재입장용).
+					if (!KeepRaidMemberOnDisconnect(*old))
+					{
+						LeaveRoom(*old);
+					}
 					KickFromTown(*old, KickReason::DuplicateLogin); // 마을도 지금 바로. 다른 캐릭터로 들어오면 데디의 CharacterId 중복 검사에 안 걸린다.
 					old->state = LoginState::Connected;
 					DisconnectSession(*old);
@@ -1213,6 +1219,12 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 
 		dedi->state = newState;
 
+		// 클리어 뒤(방 링크가 이미 풀림) 레이드가 끝났으면 이 데디로 돌아갈 끊긴 멤버를 지운다.
+		if (prevState == DediState::InGame && newState == DediState::Idle)
+		{
+			RemoveDisconnectedMembers(dedi->sessionId);
+		}
+
 		// InGame 중 마지막 멤버까지 나가 방이 사라진(roomId == 0) 뒤 레이드가 끝나 Idle로 돌아온 경우에도
 		// 실행기가 띄운 데디는 1회용이므로 종료하고 포트를 반납한다.
 		if (prevState == DediState::InGame && newState == DediState::Idle && launcher_.IsManaged(dedi->port))
@@ -1245,6 +1257,7 @@ void GameServer::HandleDediStatus(const std::shared_ptr<ISession>& session, Play
 		}
 		dedi->state = DediState::Idle;
 		dedi->roomId = 0; // 방을 못 찾았어도 데디는 풀어 준다.
+		RemoveDisconnectedMembers(dedi->sessionId);
 
 		// 실행기가 띄운 데디는 1회용: 다음 판이 깨끗한 맵에서 시작하도록 종료하고 포트 반납.
 		if (launcher_.IsManaged(dedi->port))
@@ -1324,6 +1337,7 @@ void GameServer::HandleDediAllocateAck(const std::shared_ptr<ISession>& session,
 		
 		ClearTown(*memberSession);
 		memberSession->location = PlayerLocation::InRaid;
+		memberSession->raidDediSessionId = dedi->sessionId;
 
 		SendJson(*memberSession->session, PacketId::S2C_TravelToRaid,
 			{ {"address", address}, {"ticket", ticket->second}, {"matchId", matchId} });
@@ -1509,6 +1523,7 @@ void GameServer::HandleDediPlayerJoined(const std::shared_ptr<ISession>& session
 
 	player->location = PlayerLocation::InTown;
 	player->townFallbackLocation = PlayerLocation::None;
+	player->raidDediSessionId = 0; // 레이드를 떠났다.
 	spdlog::info("[Town] session {} character {} in town serverId {}", player->session->Id(), characterId, dedi->serverId);
 }
 
@@ -1609,6 +1624,86 @@ void GameServer::BroadcastRoom(const Room& room, PacketId packetId, const nlohma
 		{
 			SendJson(*otherSession->session, packetId, json);
 		}
+	}
+}
+
+bool GameServer::KeepRaidMemberOnDisconnect(PlayerSession& playerSession)
+{
+	if (playerSession.roomId == 0 || playerSession.location != PlayerLocation::InRaid || playerSession.raidDediSessionId == 0)
+	{
+		return false;
+	}
+
+	// 돌아갈 레이드 데디가 아직 레이드 중일 때만 자리를 남긴다.
+	const DediInfo* dedi = dedis_.Find(playerSession.raidDediSessionId);
+	if (!dedi || dedi->state != DediState::InGame)
+	{
+		return false;
+	}
+
+	Room* room = rooms_.Find(playerSession.roomId);
+	if (!room)
+	{
+		return false;
+	}
+
+	const uint64_t sessionId = playerSession.session->Id();
+	auto it = std::find_if(room->members.begin(), room->members.end(),
+		[sessionId](const RoomMember& member) { return member.sessionId == sessionId; });
+	if (it == room->members.end())
+	{
+		return false;
+	}
+
+	it->sessionId = 0;
+	it->disconnected = true;
+	it->raidDediSessionId = playerSession.raidDediSessionId;
+	playerSession.roomId = 0; // 세션은 방 밖. 자리는 방에 남는다.
+
+	// 방장이었으면 접속해 있는 첫 멤버에게 넘긴다. 아무도 없으면 0 (돌아오는 사람이 받지 않는다).
+	if (room->hostSessionId == sessionId)
+	{
+		auto connected = std::find_if(room->members.begin(), room->members.end(),
+			[](const RoomMember& member) { return member.sessionId != 0; });
+		room->hostSessionId = (connected != room->members.end()) ? connected->sessionId : 0;
+	}
+
+	spdlog::info("[Raid] room {} character {} disconnected in raid, slot kept", room->roomId, it->characterId);
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} });
+	return true;
+}
+
+void GameServer::RemoveDisconnectedMembers(uint64_t dediSessionId)
+{
+	std::vector<uint64_t> emptyRooms;
+	rooms_.ForEach([&](Room& room)
+		{
+			const size_t removed = std::erase_if(room.members, [dediSessionId](const RoomMember& member)
+				{
+					return member.disconnected && member.raidDediSessionId == dediSessionId;
+				});
+			if (removed == 0)
+			{
+				return;
+			}
+
+			spdlog::info("[Raid] room {} removed {} disconnected member(s) (raid dedi session {} ended)", room.roomId, removed, dediSessionId);
+			if (room.members.empty())
+			{
+				emptyRooms.push_back(room.roomId); // ForEach 안에서는 지우지 않는다.
+				return;
+			}
+			BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} });
+		});
+
+	for (uint64_t roomId : emptyRooms)
+	{
+		if (Room* room = rooms_.Find(roomId))
+		{
+			ResetStart(*room); // 데디 역링크 정리
+		}
+		rooms_.Remove(roomId);
+		spdlog::info("[Logic] room {} closed (only disconnected members left)", roomId);
 	}
 }
 
