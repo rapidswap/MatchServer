@@ -467,6 +467,7 @@ sequenceDiagram
 | 끊긴 자리가 없음, 데디가 없거나 `InGame` 아님 | 기존처럼 마을로 (`SendToTown`) |
 | 레이드 데디 Ack 거절 / 5초 무응답 | 방에서 빼고 마을로 (`FailRaidRejoin`). 데디는 끊지 않음 |
 | Ack 뒤 40초 안에 도착(`D2S_PlayerJoined`) 없음 | 방에서 빼고 마을로 (`FailRaidRejoin`) |
+| 클라 `ClientTravel` 실패 → `C2S_TownEnterFailed`(62) | 방에서 빼고 위치 None. 마을로 보내지 않음 (클라 UI는 이미 실패 처리, 다시 입장하면 마을) |
 | 마지막으로 튕긴 사람 | 레이드 데디가 90초 유예. 그 안에 돌아오면 계속 |
 | 레이드 데디의 MatchServer 연결만 끊김 | 30초 대기. 같은 instanceId로 재등록하면 링크 복구, 아니면 정리 |
 | 재입장 중 방을 나감 | Ack가 와도 보내지 않음 → 5초 뒤 마을로 |

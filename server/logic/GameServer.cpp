@@ -1483,6 +1483,15 @@ void GameServer::HandleEnterTown(const std::shared_ptr<ISession>& session)
 void GameServer::HandleTownEnterFailed(const std::shared_ptr<ISession>& session)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
+
+	// 레이드 재입장 이동 실패: 클라는 마을 입장 요청의 실패로 처리하고 캐릭터 선택으로 돌아갔다. 자리를 비운다.
+	if (playerSession && playerSession->location == PlayerLocation::RaidRejoinPending && playerSession->rejoinAcked)
+	{
+		spdlog::info("[Raid] session {} character {} reported rejoin travel failure", session->Id(), playerSession->character.characterId);
+		FailRaidRejoin(*playerSession, false);
+		return;
+	}
+
 	// Travel을 보낸 뒤(acked)에만 의미가 있다. 늦은 중복 보고는 무시.
 	if (!playerSession || playerSession->location != PlayerLocation::TownPending || !playerSession->townAcked)
 	{
@@ -2043,16 +2052,16 @@ void GameServer::ReleaseLostRaidDedi(const LostRaidDedi& lost)
 	}
 }
 
-void GameServer::FailRaidRejoin(PlayerSession& playerSession)
+void GameServer::FailRaidRejoin(PlayerSession& playerSession, bool sendToTown)
 {
-	spdlog::info("[Raid] session {} character {} rejoin failed, send to town", playerSession.session->Id(), playerSession.character.characterId);
+	spdlog::info("[Raid] session {} character {} rejoin failed{}", playerSession.session->Id(), playerSession.character.characterId, sendToTown ? ", send to town" : "");
 	playerSession.rejoinTicket.clear();
 	playerSession.rejoinAcked = false;
 	playerSession.raidDediSessionId = 0;
 	playerSession.raidMatchId = 0;
 	playerSession.location = PlayerLocation::None;	// 캐릭터 선택 상태로 되돌린 뒤
 	LeaveRoom(playerSession);						// 되찾았던 자리를 비운다 (남은 사람에게 RoomUpdate).
-	if (!playerSession.disconnecting)
+	if (sendToTown && !playerSession.disconnecting)
 	{
 		SendToTown(playerSession);					// 원래 요청(EnterTown)대로 마을로.
 	}

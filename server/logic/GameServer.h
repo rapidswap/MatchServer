@@ -76,7 +76,8 @@ private:
 	// 레이드 데디의 D2S_ExpectAck (재입장 응답).
 	void HandleRaidRejoinAck(DediInfo& dedi, const nlohmann::json& req);
 	// 재입장 실패: 방에서 빼고 원래 요청(EnterTown)대로 마을로 보낸다.
-	void FailRaidRejoin(PlayerSession& playerSession);
+	// sendToTown=false: 클라가 이동 실패(62)를 보고한 경우. 클라 UI는 이미 실패로 돌아갔으므로 마을로 보내지 않는다.
+	void FailRaidRejoin(PlayerSession& playerSession, bool sendToTown = true);
 	// 레이드 데디의 D2S_PlayerJoined (재입장한 플레이어 도착). 받아야 InRaid가 된다.
 	void HandleRaidPlayerJoined(DediInfo& dedi, const nlohmann::json& req);
 	// 레이드에 남은 사람(InRaid, 재입장 중, 끊긴 자리)이 없으면 레이드 데디에 S2D_Cancel을 보내 바로 끝낸다 (전원 마을 복귀).
