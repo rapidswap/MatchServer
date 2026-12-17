@@ -23,6 +23,7 @@ struct RoomMember
 	uint64_t worldId = 0;			// 표시용 (방은 월드 공용).
 	bool disconnected = false;		// 레이드 중 끊김. 이때 sessionId는 0.
 	uint64_t raidDediSessionId = 0; // 끊길 때 있던 레이드 데디.
+	uint64_t raidMatchId = 0;		// 끊길 때 있던 레이드의 matchId.
 };
 
 struct Room

@@ -66,6 +66,12 @@ private:
 	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession);
 	// 이 레이드 데디로 돌아갈 끊긴 멤버를 지운다 (데디가 끝났거나 끊겼을 때). 비면 방도 지운다.
 	void RemoveDisconnectedMembers(uint64_t dediSessionId);
+	// 끊긴 레이드 멤버 기록이 있으면 그 레이드 데디로 재입장을 시작하고 true. 없으면 false (호출한 쪽이 마을로).
+	bool TryRejoinRaid(PlayerSession& playerSession);
+	// 레이드 데디의 D2S_ExpectAck (재입장 응답).
+	void HandleRaidRejoinAck(DediInfo& dedi, const nlohmann::json& req);
+	// 재입장 실패: 방에서 빼고 원래 요청(EnterTown)대로 마을로 보낸다.
+	void FailRaidRejoin(PlayerSession& playerSession);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
 

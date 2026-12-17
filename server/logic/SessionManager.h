@@ -26,6 +26,7 @@ enum class PlayerLocation : uint8_t
 	TownPending,	// 마을 데디에 티켓을 넣는 중 ~ 도착 전.
 	InTown,			// 마을 데디 PreLogin 통과 (D2S_PlayerJoined).
 	InRaid,			// 레이드로 이동함.
+	RaidRejoinPending,	// 끊겼던 레이드로 재입장 중 (레이드 데디 Ack 대기).
 };
 
 // 로그인이 끝난 상태인가 (LoggedIn 이후 단계 전부) 상태가 늘어나도 여기만 고친다.
@@ -51,6 +52,9 @@ struct PlayerSession
 	std::chrono::steady_clock::time_point townSentAt;		// ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToTown 보낸 시각.
 	std::string townTicket;									// Ack 전까지만 보관, TravelToTown에 실어 보내고 지운다.
 	uint64_t raidDediSessionId = 0;							// InRaid일 때 들어간 레이드 데디. 클리어 후 방 링크가 지워져도 재입장할 곳.
+	uint64_t raidMatchId = 0;								// InRaid일 때의 matchId. 클리어 후 방 matchId가 0이 돼도 재입장에 쓴다.
+	std::string rejoinTicket;								// 재입장 Ack 전까지만 보관, TravelToRaid에 실어 보내고 지운다.
+	std::chrono::steady_clock::time_point rejoinSentAt;		// 재입장 ExpectPlayer 보낸 시각.
 };
 
 class SessionManager
