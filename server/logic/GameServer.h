@@ -69,19 +69,26 @@ private:
 	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession, KickReason reason);
 	// 레이드 중인 레이드 데디인가 (MatchServer 연결만 잃고 재접속을 기다리는 데디 포함).
 	bool IsRaidDediInGame(uint64_t dediSessionId);
-	// 이 레이드 데디로 돌아갈 끊긴 멤버를 지운다 (데디가 끝났거나 끊겼을 때). 비면 방도 지운다.
+	// 방 안의 내 자리를 오프라인 자리(sessionId 0, disconnected)로 바꾸고 세션은 방 밖으로. 돌아갈 레이드(dedi, match)를 자리에 기록한다.
+	// 방장이었으면 접속자 중 첫 멤버에게 넘긴다. 자리가 없으면 false.
+	bool MakeMemberOffline(PlayerSession& playerSession, uint64_t raidDediSessionId, uint64_t raidMatchId);
+	// 이 레이드 데디가 끝났다(Idle, 끊김): 그 데디를 가리키는 오프라인 자리의 레이드 링크만 지운다. 자리는 다시 들어올 때까지 남는다.
+	// 접속자가 한 명도 없는 방은 지운다.
 	void RemoveDisconnectedMembers(uint64_t dediSessionId);
-	// 끊긴 레이드 멤버 기록이 있으면 그 레이드 데디로 재입장을 시작하고 true. 없으면 false (호출한 쪽이 마을로).
+	// 이 캐릭터의 오프라인 자리가 있으면 되찾는다(방 소속 복구). 그 자리의 레이드가 진행 중(InGame)이면 재입장을 시작하고 true,
+	// 아니면 false (호출한 쪽이 마을로, 파티에 포함된 채로). 자리가 없어도 false.
 	bool TryRejoinRaid(PlayerSession& playerSession);
 	// 레이드 데디의 D2S_ExpectAck (재입장 응답).
 	void HandleRaidRejoinAck(DediInfo& dedi, const nlohmann::json& req);
-	// 재입장 실패: 방에서 빼고 원래 요청(EnterTown)대로 마을로 보낸다.
-	// sendToTown=false: 클라가 이동 실패(62)를 보고한 경우. 클라 UI는 이미 실패로 돌아갔으므로 마을로 보내지 않는다.
+	// 재입장 실패: 파티 자리는 둔 채 원래 요청(EnterTown)대로 마을로 보낸다.
+	// sendToTown=false: 클라가 이동 실패(62)를 보고한 경우. 클라 UI는 이미 캐릭터 선택으로 돌아갔으므로 마을로 보내지 않고,
+	// 오프라인 자리로 되돌려 다음 입장 때 다시 재입장을 시도하게 한다. 끊기는 중이어도 같다.
 	void FailRaidRejoin(PlayerSession& playerSession, bool sendToTown = true);
 	// 레이드 데디의 D2S_PlayerJoined (재입장한 플레이어 도착). 받아야 InRaid가 된다.
 	void HandleRaidPlayerJoined(DediInfo& dedi, const nlohmann::json& req);
-	// 레이드에 남은 사람(InRaid, 재입장 중, 끊긴 자리)이 없으면 레이드 데디에 S2D_Cancel을 보내 바로 끝낸다 (전원 마을 복귀).
-	void EndRaidIfAbandoned(uint64_t roomId);
+	// 이 레이드 데디 안에 접속한 사람(InRaid, 재입장 중)이 없으면 S2D_Cancel{matchId}를 보내 바로 끝낸다. 오프라인 자리는 세지 않는다.
+	// exceptSessionId: 지금 끊기는 세션 (아직 InRaid로 남아 있어 빼고 센다). matchId는 방이 아니라 세션에서 받는다 (클리어 뒤 방은 matchId 0).
+	void EndRaidIfEmpty(uint64_t raidDediSessionId, uint64_t raidMatchId, uint64_t exceptSessionId = 0);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
 
