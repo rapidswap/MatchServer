@@ -54,7 +54,8 @@ struct PlayerSession
 	uint64_t raidDediSessionId = 0;							// InRaid일 때 들어간 레이드 데디. 클리어 후 방 링크가 지워져도 재입장할 곳.
 	uint64_t raidMatchId = 0;								// InRaid일 때의 matchId. 클리어 후 방 matchId가 0이 돼도 재입장에 쓴다.
 	std::string rejoinTicket;								// 재입장 Ack 전까지만 보관, TravelToRaid에 실어 보내고 지운다.
-	std::chrono::steady_clock::time_point rejoinSentAt;		// 재입장 ExpectPlayer 보낸 시각.
+	std::chrono::steady_clock::time_point rejoinSentAt;		// 재입장 ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToRaid 보낸 시각.
+	bool rejoinAcked = false;								// 레이드 데디가 재입장 티켓을 받음 (TravelToRaid 보냄, 도착(D2S_PlayerJoined) 대기).
 };
 
 class SessionManager

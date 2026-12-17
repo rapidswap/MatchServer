@@ -432,6 +432,14 @@ sequenceDiagram
 - 재입장은 클라가 기존처럼 `C2S_EnterTown`을 보낼 때 서버가 판단한다(`TryRejoinRaid`). 끊긴 자리가 있고 그 데디가 아직 `InGame`이면 마을 대신 레이드로 보낸다. 클라에 새 요청을 만들지 않는다
 - 레이드 데디에 새 티켓을 주는 데 `S2D_ExpectPlayer`(204)·`D2S_ExpectAck`(104)를 그대로 쓴다. 받는 데디의 role로 분기한다. 패킷을 추가하지 않는다
 - 레이드 재입장 Ack가 5초 안에 안 오거나 거절이면 데디를 끊지 않고(다른 파티원이 싸우는 중) 그 사람만 방에서 빼고 원래 요청대로 마을로 보낸다(`FailRaidRejoin`)
+- 재입장은 레이드 데디가 도착을 `D2S_PlayerJoined`(105)로 알려야 끝난다(`RaidRejoinPending` → `InRaid`). Ack 뒤 40초(티켓 30 + 10) 안에 안 오면 이동 실패로 보고 마을로 보낸다 (2026-12-17)
+  → Ack만 보고 `InRaid`로 두면 이동에 실패한 사람이 레이드가 끝날 때까지 어디에도 없는 상태로 남는다
+- 레이드 중 클라 TCP가 끊기거나 중복 로그인으로 밀려나 자리를 남길 때, 레이드 데디에 `S2D_Kick`(202)을 보내 게임 연결도 끊는다 (2026-12-17)
+  → MatchServer 없이 레이드를 계속하면 끝난 뒤 `C2S_LeaveRaid`를 보낼 수 없다. 끊고 다시 켜서 재입장하는 한 가지 길로 통일한다. 크래시라면 데디에 남은 옛 연결을 타임아웃 전에 정리하는 효과도 있다
+- 레이드 데디는 마지막 플레이어가 나가도 바로 Idle로 가지 않고 90초(`RaidEmptyGraceSec`) 기다린다. 전원이 `C2S_LeaveRaid`로 정상 퇴장했으면(끊긴 자리도 레이드 안의 사람도 없음) 서버가 `S2D_Cancel{matchId}`를 보내 바로 끝낸다(`EndRaidIfAbandoned`) (2026-12-17)
+  → 예전 1차 규칙(마지막 퇴장 = 즉시 종료)은 마지막으로 튕긴 사람의 재입장을 막는다. 유예만 두면 정상 퇴장한 파티가 90초 동안 다음 시작을 못 한다
+- 레이드 중(`InGame`) 레이드 데디의 MatchServer 연결만 끊기면 방·끊긴 멤버 링크를 30초(`kRaidDediReconnectGrace`) 동안 지우지 않는다. 같은 `instanceId`로 다시 등록하면 방, 플레이어, 끊긴 멤버가 가리키는 데디 세션을 새 세션으로 옮긴다(`RebindRaidDedi`). 안 오면 예전처럼 정리한다(`ReleaseLostRaidDedi`) (2026-12-17)
+  → 데디는 3초마다 재접속하므로 짧은 끊김은 복구된다. 링크를 바로 지우면 레이드는 계속되는데 재입장·결과 보고·마을 복귀가 모두 끊긴다
 - 접속한 사람이 없는 방에서 돌아오면 그 사람이 방장이 된다. 끊긴 멤버는 방장으로 표시하지 않는다(`isHost`)
 - 정리: 레이드 데디가 `InGame → Idle`이 되거나 끊기면 그 데디로 돌아갈 끊긴 멤버를 지우고, 끊긴 멤버만 남은 방은 지운다(`RemoveDisconnectedMembers`)
 
@@ -458,6 +466,9 @@ sequenceDiagram
 |---|---|
 | 끊긴 자리가 없음, 데디가 없거나 `InGame` 아님 | 기존처럼 마을로 (`SendToTown`) |
 | 레이드 데디 Ack 거절 / 5초 무응답 | 방에서 빼고 마을로 (`FailRaidRejoin`). 데디는 끊지 않음 |
+| Ack 뒤 40초 안에 도착(`D2S_PlayerJoined`) 없음 | 방에서 빼고 마을로 (`FailRaidRejoin`) |
+| 마지막으로 튕긴 사람 | 레이드 데디가 90초 유예. 그 안에 돌아오면 계속 |
+| 레이드 데디의 MatchServer 연결만 끊김 | 30초 대기. 같은 instanceId로 재등록하면 링크 복구, 아니면 정리 |
 | 재입장 중 방을 나감 | Ack가 와도 보내지 않음 → 5초 뒤 마을로 |
 | 재입장 중 또 끊김 | 자리 유지 (다시 켜면 또 재입장) |
 | 레이드 데디 종료(Idle·끊김) | 그 데디로 돌아갈 끊긴 멤버 삭제, 빈 방 삭제 |
@@ -470,14 +481,15 @@ sequenceDiagram
 | 3 | EK 레이드 데디: InGame일 때만 재입장 티켓 받기, 같은 캐릭터 옛 연결 킥 | 완료 (EK `df86e1c3`) |
 | 4 | EK 레이드 GameMode: 레이드 단계별 스폰 (정비소 PlayerStart / 레이드 도중 사망 관전 / 클리어 장소) | 완료 (EK `a231f5e1`) |
 | 5 | EK 클라: 재입장 시 마을 입장 대기 해제, 로딩 화면 | 완료 (EK `3fe9fc98`) |
-| 6 | dummy_client 재입장 시나리오 | 예정 |
+| 6 | 끊김 보완: 레이드 데디 킥, 도착 확인, 빈 레이드 유예·전원 퇴장 시 종료, 데디 재접속 복구 (EK 데디는 204·202를 역할과 상관없이 처리) | 완료 (2026-12-17) |
+| 7 | dummy_client 재입장 시나리오 | 예정 |
 
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
 - D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106 (102는 미구현)
-- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 마을 데디만 처리. 204·104는 마을 입장과 레이드 재입장(4-5) 둘 다)
+- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202·204·104·105는 마을과 레이드 재입장(4-5) 둘 다. 레이드 데디의 105는 재입장 도착만)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`

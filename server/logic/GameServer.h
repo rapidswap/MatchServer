@@ -6,8 +6,10 @@
 #include "DediLauncher.h"
 #include "db/DbConfig.h"
 
+#include <chrono>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <nlohmann/json.hpp>
 
 class IAccountStore;
@@ -63,7 +65,10 @@ private:
 	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게 따로 응답하지 않는다 (시작 중이면 CancelStart의 StartCancelled는 본인도 받는다).
 	void LeaveRoom(PlayerSession& playerSession);
 	// 레이드 중(InRaid) 끊기면 방에서 빼지 않고 자리를 남긴다. 남겼으면 true, 아니면 false (호출한 쪽이 LeaveRoom).
-	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession);
+	// 남겼으면 레이드 데디에 S2D_Kick(reason)을 보내 게임 연결도 끊는다 (다시 켜면 재입장).
+	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession, KickReason reason);
+	// 레이드 중인 레이드 데디인가 (MatchServer 연결만 잃고 재접속을 기다리는 데디 포함).
+	bool IsRaidDediInGame(uint64_t dediSessionId);
 	// 이 레이드 데디로 돌아갈 끊긴 멤버를 지운다 (데디가 끝났거나 끊겼을 때). 비면 방도 지운다.
 	void RemoveDisconnectedMembers(uint64_t dediSessionId);
 	// 끊긴 레이드 멤버 기록이 있으면 그 레이드 데디로 재입장을 시작하고 true. 없으면 false (호출한 쪽이 마을로).
@@ -72,6 +77,10 @@ private:
 	void HandleRaidRejoinAck(DediInfo& dedi, const nlohmann::json& req);
 	// 재입장 실패: 방에서 빼고 원래 요청(EnterTown)대로 마을로 보낸다.
 	void FailRaidRejoin(PlayerSession& playerSession);
+	// 레이드 데디의 D2S_PlayerJoined (재입장한 플레이어 도착). 받아야 InRaid가 된다.
+	void HandleRaidPlayerJoined(DediInfo& dedi, const nlohmann::json& req);
+	// 레이드에 남은 사람(InRaid, 재입장 중, 끊긴 자리)이 없으면 레이드 데디에 S2D_Cancel을 보내 바로 끝낸다 (전원 마을 복귀).
+	void EndRaidIfAbandoned(uint64_t roomId);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
 
@@ -101,6 +110,22 @@ private:
 	void KickFromTown(PlayerSession& playerSession, KickReason reason);
 
 private:
+	// 레이드 중(InGame)에 MatchServer 연결이 끊긴 레이드 데디. 같은 instanceId로 다시 등록하면 방·멤버 링크를 새 세션으로 옮긴다.
+	struct LostRaidDedi
+	{
+		uint64_t sessionId = 0;		// 끊긴 세션 (방, 플레이어가 아직 이 값을 가리킨다).
+		uint64_t roomId = 0;
+		uint16_t port = 0;
+		std::chrono::steady_clock::time_point lostAt;
+	};
+
+	// 다시 등록한 레이드 데디에 끊기기 전 링크(방, 플레이어, 끊긴 멤버)를 옮긴다.
+	void RebindRaidDedi(DediInfo& dedi, const LostRaidDedi& lost);
+	// 유예 시간 안에 돌아오지 않은 레이드 데디 정리 (예전 끊김 처리와 같다: 방 Waiting, 끊긴 멤버 삭제, 실행기 프로세스 종료).
+	void ReleaseLostRaidDedi(const LostRaidDedi& lost);
+
+	std::unordered_map<std::string, LostRaidDedi> lostRaidDedis_; // instanceId -> 끊긴 레이드 데디.
+
 	IAccountStore& store_;
 
 	GameConfig gameConfig_;		// dediKey가 nullopt면 데디 등록 전부 거절.
