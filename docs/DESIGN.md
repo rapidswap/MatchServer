@@ -252,7 +252,7 @@ Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`R
   → 요청-응답 순서를 지켜야 기존 클라·더미 테스트의 "다음 패킷이 응답" 가정이 깨지지 않는다
 - 데디에 보내는 정보: `{ticket, characterId, accountId, classId, name, expireSec}`. 클라 URL에는 티켓과 CharacterId만
   → 이름·직업은 클라가 보낸 값을 믿지 않는다. 데디는 티켓으로 미리 받은 값을 찾는다
-- 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid)을 로그인 상태와 따로 둔다. None이 아니면 캐릭터 재선택·재입장 요청을 거절
+- 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid, 재입장 중 RaidRejoinPending — 4-5)을 로그인 상태와 따로 둔다. None이 아니면 캐릭터 재선택·재입장 요청을 거절
 - 실패 시 클라는 캐릭터 선택 화면에 머문다. MatchServer TCP가 끊긴 경우만 로그인 화면으로
 
 #### 시퀀스 (성공 경로)
@@ -421,12 +421,63 @@ sequenceDiagram
 | 3 | `D2S_PlayerLeft` pos 검사·저장, `S2D_ExpectPlayer` pos 전달, dummy_client 확인 | 예정 |
 | 4 | EK 데디: Logout 때 pos 전송, Arrivals에 보관, `RestartPlayer` 복원·검사 | 예정 |
 
+### 4-5. 레이드 재접속 설계 (2026-12-17 확정)
+게임을 다시 켠(크래시·강제 종료) 레이드 멤버를 마을 대신 진행 중인 레이드로 돌려보낸다.
+
+#### 결정
+- 레이드 중(`InRaid`, 재입장 중 `RaidRejoinPending` 포함) 클라 TCP가 끊기거나 중복 로그인으로 밀려나면 방에서 빼지 않고 자리를 남긴다(`RoomMember.disconnected`, `sessionId=0`). 그 외에는 기존처럼 `LeaveRoom`
+  → 세션은 연결의 수명, 멤버 자리는 파티의 수명. 둘을 분리해야 같은 캐릭터가 돌아왔을 때 어느 방·어느 데디인지 다시 찾을 수 있다
+- 돌아갈 레이드 데디와 matchId는 플레이어 쪽(`PlayerSession.raidDediSessionId`·`raidMatchId`, 끊기면 `RoomMember`로 복사)에 기록한다. `TravelToRaid` 때 기록하고 마을 도착(`D2S_PlayerJoined`) 때 지운다
+  → 클리어(`D2S_Result`) 뒤 `ResetStart`가 방의 데디 링크와 matchId를 지우므로 방만 보고는 돌아갈 곳을 알 수 없다
+- 재입장은 클라가 기존처럼 `C2S_EnterTown`을 보낼 때 서버가 판단한다(`TryRejoinRaid`). 끊긴 자리가 있고 그 데디가 아직 `InGame`이면 마을 대신 레이드로 보낸다. 클라에 새 요청을 만들지 않는다
+- 레이드 데디에 새 티켓을 주는 데 `S2D_ExpectPlayer`(204)·`D2S_ExpectAck`(104)를 그대로 쓴다. 받는 데디의 role로 분기한다. 패킷을 추가하지 않는다
+- 레이드 재입장 Ack가 5초 안에 안 오거나 거절이면 데디를 끊지 않고(다른 파티원이 싸우는 중) 그 사람만 방에서 빼고 원래 요청대로 마을로 보낸다(`FailRaidRejoin`)
+- 접속한 사람이 없는 방에서 돌아오면 그 사람이 방장이 된다. 끊긴 멤버는 방장으로 표시하지 않는다(`isHost`)
+- 정리: 레이드 데디가 `InGame → Idle`이 되거나 끊기면 그 데디로 돌아갈 끊긴 멤버를 지우고, 끊긴 멤버만 남은 방은 지운다(`RemoveDisconnectedMembers`)
+
+#### 시퀀스 (성공 경로)
+```mermaid
+sequenceDiagram
+    participant C as 클라(다시 켬)
+    participant M as MatchServer
+    participant R as 레이드 데디
+    C--xM: TCP 끊김 (또는 중복 로그인으로 옛 세션 킥)
+    M->>M: InRaid → 자리 유지 (disconnected)
+    C->>M: 로그인 → 월드 → 캐릭터 선택 → C2S_EnterTown
+    M->>M: TryRejoinRaid: 끊긴 자리 있음, 데디 InGame
+    M->>M: 자리 되찾기, RaidRejoinPending
+    M->>R: S2D_ExpectPlayer (204) {ticket, characterId, accountId, classId, name, expireSec}
+    R->>M: D2S_ExpectAck (104) {characterId, ok}
+    M->>M: InRaid
+    M->>C: S2C_TravelToRaid {address, ticket, matchId}
+    C->>R: 접속 (같은 캐릭터 옛 연결은 데디가 킥)
+```
+
+#### 시간 제한과 실패
+| 상황 | 처리 |
+|---|---|
+| 끊긴 자리가 없음, 데디가 없거나 `InGame` 아님 | 기존처럼 마을로 (`SendToTown`) |
+| 레이드 데디 Ack 거절 / 5초 무응답 | 방에서 빼고 마을로 (`FailRaidRejoin`). 데디는 끊지 않음 |
+| 재입장 중 방을 나감 | Ack가 와도 보내지 않음 → 5초 뒤 마을로 |
+| 재입장 중 또 끊김 | 자리 유지 (다시 켜면 또 재입장) |
+| 레이드 데디 종료(Idle·끊김) | 그 데디로 돌아갈 끊긴 멤버 삭제, 빈 방 삭제 |
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | 끊긴 레이드 멤버 자리 유지, 레이드 데디 종료 시 정리 | 완료 `1e3cd8b` |
+| 2 | `C2S_EnterTown` 재입장 분기, 레이드 데디 `D2S_ExpectAck`, 5초 타임아웃 | 완료 `8e662ae` |
+| 3 | EK 레이드 데디: InGame일 때만 재입장 티켓 받기, 같은 캐릭터 옛 연결 킥 | 완료 (EK `df86e1c3`) |
+| 4 | EK 레이드 GameMode: 레이드 단계별 스폰 (정비소 PlayerStart / 레이드 도중 사망 관전 / 클리어 장소) | 완료 (EK `a231f5e1`) |
+| 5 | EK 클라: 재입장 시 마을 입장 대기 해제, 로딩 화면 | 완료 (EK `3fe9fc98`) |
+| 6 | dummy_client 재입장 시나리오 | 예정 |
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
 - D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106 (102는 미구현)
-- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 마을 데디만 처리)
+- S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202는 마을 데디만 처리. 204·104는 마을 입장과 레이드 재입장(4-5) 둘 다)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`
