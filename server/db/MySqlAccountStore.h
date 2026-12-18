@@ -29,6 +29,8 @@ public:
 
 	virtual void ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback) override;
 
+	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
+
 private:
 	bool Connect();
 
@@ -55,6 +57,9 @@ private:
 
 	// 성공하면 out을 slot 순서로 채운다. 실패하면 out은 비어있다.
 	AuthResult DoListCharacters(uint64_t accountId, std::vector<CharacterInfo>& out);
+
+	// 실패해도 에러 로그만 남긴다.
+	void DoSaveTownPosition(uint64_t characterId, TownPosition pos);
 
 private:
 	DbConfig config_;

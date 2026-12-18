@@ -78,14 +78,15 @@ enum class PacketId : uint16_t
 	D2S_AllocateAck				= 103, // {"matchId":1,"ok":true}  Allocate를 받고 티켓을 저장한 뒤
 	D2S_ExpectAck				= 104, // {"characterId":1,"ok":true}
 	D2S_PlayerJoined			= 105, // {"characterId":1}
-	D2S_PlayerLeft				= 106, // {"characterId":1}
+	D2S_PlayerLeft				= 106, // {"characterId":1, "pos":{"x":0,"y":0,"z":0,"yaw":0}}  pos는 선택(town만): 퇴장 위치 → DB 저장 (4-4)
 
 	// 200 ~ 299: 서버 -> 데디.
 	S2D_RegisterAck				= 200, // {"serverId":1}
 	S2D_Allocate				= 201, // {"matchId":1,"expireSec":30,"players":[{"characterId":1,"ticket":"...","name":"...","classId":1}]}
 	S2D_Kick					= 202, // {"characterId":1,"reason":1}
 	S2D_Cancel					= 203, // {"matchId":1}  시작 처리 중 취소 → 티켓 폐기, Idle로
-	S2D_ExpectPlayer			= 204, // {"ticket","characterId", "accountId", "classId", "name", "expireSec":30}
+	S2D_ExpectPlayer			= 204, // {"ticket","characterId", "accountId", "classId", "name", "expireSec":30,
+	                                   //  "pos":{...}(선택, town: 저장 위치), "raidReturn":true(선택, town: 레이드 복귀 → RaidReturn PlayerStart)}
 
 };
 

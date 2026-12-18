@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <sodium.h>
+#include <cmath>
+#include <optional>
 
 namespace
 {
@@ -126,6 +128,56 @@ namespace
 
 		out = it->get<bool>();
 		return true;
+	}
+
+	constexpr double kMaxTownCoord = 1e6; // |x|,|y|,|z| 상한 (cm). 데디 버그로 쓰레기 값이 DB에 남지 않게.
+
+	// "pos":{"x","y","z","yaw"} 파싱.
+	// - 필드가 없으면: nullopt, outInvalid = false  (첫 접속, 옛 데디: 정상)
+	// - 있는데 잘못됐으면: nullopt, outInvalid = true (경고 로그용)
+	std::optional<TownPosition> GetTownPosition(const nlohmann::json& req, bool& outInvalid)
+	{
+		outInvalid = false;
+		auto it = req.find("pos");
+		if (it == req.end())
+		{
+			return std::nullopt;
+		}
+
+		// 아래에서 하나라도 실패하면 잘못된 값.
+		outInvalid = true;
+		if (!it->is_object())
+		{
+			return std::nullopt;
+		}
+
+		const char* keys[4] = { "x","y","z","yaw" };
+		double values[4] = {};
+		for (int i = 0; i < 4;++i)
+		{
+			auto field = it->find(keys[i]);
+
+			// is_number: 정수도 받는다. 언리얼 JSON을 100.0을 "100"으로 쓸 수 있다.
+			if (field == it->end() || !field->is_number())
+			{
+				return std::nullopt;
+			}
+
+			values[i] = field->get<double>();
+			if (!std::isfinite(values[i]) || (i < 3 && std::abs(values[i]) > kMaxTownCoord))
+			{
+				return std::nullopt;
+			}
+		}
+
+		outInvalid = false;
+		return TownPosition{ static_cast<float>(values[0]), static_cast<float>(values[1]),
+			static_cast<float>(values[2]), static_cast<float>(values[3]) };
+	}
+
+	nlohmann::json TownPositionToJson(const TownPosition& pos)
+	{
+		return { {"x",pos.x},{"y",pos.y},{"z",pos.z},{"yaw",pos.yaw} };
 	}
 
 	// 종료 예약. 실제 맵 정리는 OnDisconnected에서만 하되, 그 사이 큐에 남은 패킷은 OnPacket에서 무시한다.
@@ -1669,7 +1721,29 @@ void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, 
 		return;
 	}
 
+	// 위치 저장은 세션 검사보다 먼저 한다  (4-4)
+	// 클라가 게임을 끄면 MatchServer TCP가 먼저 끊겨, PlayerLeft가 올 때 세션이 없을 수 있다.
+	bool posInvalid = false;
+	const std::optional<TownPosition> pos = GetTownPosition(req, posInvalid);
+
+	if (posInvalid)
+	{
+		// 위치만 버린다. 퇴장 처리는 그대로 (위치는 부가 정보라 데디를 끊을 이유가 아니다.)
+		spdlog::warn("[Town] serverId={} character {} bad pos, position dropped", dedi->serverId, characterId);
+	}
+	else if (pos)
+	{
+		store_.SaveTownPosition(characterId, *pos);
+	}
+
 	PlayerSession* player = FindTownPlayer(session->Id(), characterId);
+	
+	if (player && pos)
+	{
+		// 세션 캐시도 갱신: 같은 접속에서 다시 마을에 들어갈 때 DB를 다시 읽지 않아도 최신 위치를 쓴다.
+		player->character.townPos = *pos;
+	}
+	
 	if (!player || player->location != PlayerLocation::InTown)
 	{
 		spdlog::info("[Town] serverId={} player left character {} not in town, ignore", dedi->serverId, characterId);
@@ -2291,11 +2365,25 @@ void GameServer::SendToTown(PlayerSession& playerSession, PlayerLocation fallbac
 	playerSession.townTicket = MakeTicket();
 
 	const CharacterInfo& character = playerSession.character;
-	SendJson(*townSession->session, PacketId::S2D_ExpectPlayer, { {"ticket",playerSession.townTicket},{"characterId",character.characterId},
-		{"accountId",playerSession.accountId},{"classId",character.classId},
-		{"name",character.name},{"expireSec",kTicketExpireSec} });
-	spdlog::info("[Town] session {} character {} world {} -> town serverId={} (dedi world {}) expect sent",
-		playerSession.session->Id(), character.characterId, playerSession.worldId, town->serverId, town->worldId);
+	nlohmann::json expect = { {"ticket", playerSession.townTicket}, {"characterId", character.characterId},
+		{"accountId", playerSession.accountId}, {"classId", character.classId},
+		{"name", character.name}, {"expireSec", kTicketExpireSec} };
+
+	// fallbackLocation == InRaid: 레이드 종료, C2S_LeaveRaid로 레이드에서 돌아오는 경우만 해당한다.
+	const bool bRaidReturn = fallbackLocation == PlayerLocation::InRaid;
+	if (bRaidReturn)
+	{
+		expect["raidReturn"] = true;	// 저장 위치 대신 마을 레이드 입구 앞 (4-4)
+	}
+	else if (character.townPos)
+	{
+		expect["pos"] = TownPositionToJson(*character.townPos);
+	}
+	SendJson(*townSession->session, PacketId::S2D_ExpectPlayer, expect);
+
+	spdlog::info("[Town] session {} character {} world {} -> town serverId={} (dedi world {}) expect sent ({})",
+		playerSession.session->Id(), character.characterId, playerSession.worldId, town->serverId, town->worldId,
+		bRaidReturn ? "raid return" : (character.townPos ? "saved pos" : "player start"));
 }
 
 void GameServer::FailTownEnter(PlayerSession& playerSession, TownEnterFailReason reason)

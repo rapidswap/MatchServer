@@ -1,7 +1,9 @@
 #include <spdlog/spdlog.h>
 #include <asio.hpp>
 #include "PacketDefs.h"
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -1086,6 +1088,30 @@ void TownAck(Player& dedi, uint64_t characterId, bool ok)
 	SendOnly(dedi, PacketId::D2S_ExpectAck, { {"characterId", characterId}, {"ok", ok} });
 }
 
+// ExpectPlayer의 "pos"가 기대값과 같은가 (float 저장이라 0.01 오차 허용). want가 nullopt면 pos가 없어야 한다
+bool ExpectPosIs(const nlohmann::json& expect, std::optional<std::array<double, 4>> want)
+{
+	auto it = expect.find("pos");
+	if (!want)
+	{
+		return it == expect.end();
+	}
+	if (it == expect.end() || !it->is_object())
+	{
+		return false;
+	}
+	const char* keys[4] = { "x", "y", "z", "yaw" };
+	for (int i = 0; i < 4; ++i)
+	{
+		auto f = it->find(keys[i]);
+		if (f == it->end() || !f->is_number() || std::abs(f->get<double>() - (*want)[i]) > 0.01)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 void RunTown(const std::string& idPrefix, const std::string& pw)
 {
 	auto key = LoadDediKeyForTest("config/local.json");
@@ -1200,6 +1226,78 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 			"8 after Left -> A can enter again with a new ticket");
 		TownAck(T, cids[0], true);
 		Check(TownResultOf(A) == 0, "8 A TravelToTown again");
+	}
+
+	// 8-1~8-4) 마을 위치 저장·전달 (DESIGN 4-4). A는 8에서 TravelToTown을 받은 상태 (TownPending)
+	{
+		const std::array<double, 4> posA{ 1234.5, -2345.25, 345.75, 90.0 };
+		const std::array<double, 4> posInt{ 100.0, 200.0, 300.0, 0.0 };
+
+		// 8-1) Left에 pos → 다시 입장하면 ExpectPlayer에 같은 pos (x, y, z, yaw가 섞이지 않았는지까지)
+		DediStatus(T, DediState::Idle, 1);
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[0]} });
+		SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[0]},
+			{"pos", { {"x", posA[0]}, {"y", posA[1]}, {"z", posA[2]}, {"yaw", posA[3]} }} });
+		// 데디(T)와 클라(A)는 다른 연결이라 서버 처리 순서가 보장되지 않는다. Left가 먼저 처리되게 잠깐 기다린다 (8과 같음)
+		ExpectNothing(A, "8-1 A gets nothing on Joined/Left");
+		EnterTown(A);
+		{
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posA) && !expect->contains("raidReturn"),
+				"8-1 Left with pos -> next ExpectPlayer has same pos (x,y,z,yaw), no raidReturn");
+			TownAck(T, cids[0], true);
+			Check(TownResultOf(A) == 0, "8-1 A TravelToTown");
+		}
+
+		// 8-2) 잘못된 pos (문자열, 범위 밖, 필드 누락) → 데디는 끊기지 않고 퇴장 처리, 위치는 이전 값 유지
+		const nlohmann::json badPositions[] = {
+			{ {"x", "a"}, {"y", 0}, {"z", 0}, {"yaw", 0} },
+			{ {"x", 2000000.0}, {"y", 0}, {"z", 0}, {"yaw", 0} },
+			{ {"x", 0}, {"y", 0}, {"z", 0} },
+			nlohmann::json::array({ 1, 2, 3, 4 }),
+		};
+		int badIndex = 0;
+		for (const nlohmann::json& bad : badPositions)
+		{
+			const std::string tag = "8-2." + std::to_string(++badIndex);
+			DediStatus(T, DediState::Idle, 1);
+			SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[0]} });
+			SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[0]}, {"pos", bad} });
+			Check(!ClosedWithin(T, 300), tag + " bad pos -> town dedi not disconnected");
+			EnterTown(A);
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posA), tag + " bad pos dropped, left processed, previous pos kept");
+			TownAck(T, cids[0], true);
+			Check(TownResultOf(A) == 0, tag + " A TravelToTown");
+		}
+
+		// 8-3) 정수 좌표도 받는다 (언리얼 JSON은 100.0을 100으로 쓸 수 있다)
+		DediStatus(T, DediState::Idle, 1);
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[0]} });
+		SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[0]},
+			{"pos", { {"x", 100}, {"y", 200}, {"z", 300}, {"yaw", 0} }} });
+		ExpectNothing(A, "8-3 A gets nothing on Joined/Left");
+		EnterTown(A);
+		{
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posInt), "8-3 integer pos accepted");
+			TownAck(T, cids[0], true);
+			Check(TownResultOf(A) == 0, "8-3 A TravelToTown");
+		}
+
+		// 8-4) 위치 없이 Left → 저장 위치는 그대로 (pos 없는 Left는 위치를 지우지 않는다)
+		DediStatus(T, DediState::Idle, 1);
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[0]} });
+		SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[0]} });
+		ExpectNothing(A, "8-4 A gets nothing on Joined/Left");
+		EnterTown(A);
+		{
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posInt), "8-4 Left without pos -> saved pos kept");
+			TownAck(T, cids[0], true);
+			Check(TownResultOf(A) == 0, "8-4 A TravelToTown (A stays TownPending for step 11)");
+		}
+		spdlog::info("[town] 8 position: characterId={} expected in DB (100, 200, 300, 0)", cids[0]);
 	}
 
 	// 9) 데디가 거절 → ServerFailed

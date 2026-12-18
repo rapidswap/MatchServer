@@ -34,3 +34,9 @@ void MemoryAccountStore::ListCharacters(uint64_t accountId, CharacterListCallbac
 	(void)accountId;
 	cb(AuthResult::Ok, {}); // 메모리 저장소는 캐릭터를 만들지 않는다(테스트용).
 }
+
+void MemoryAccountStore::SaveTownPosition(uint64_t characterId, TownPosition pos)
+{
+	(void)characterId;
+	(void)pos; // 메모리 저장소는 캐릭터가 없으므로 위치도 저장하지 않는다(테스트용).
+}

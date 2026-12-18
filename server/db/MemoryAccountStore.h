@@ -13,6 +13,8 @@ public:
 
 	virtual void ListCharacters(uint64_t accountId, CharacterListCallback cb) override;
 
+	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
+
 private:
 
 	struct Account

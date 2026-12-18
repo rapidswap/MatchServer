@@ -8,7 +8,7 @@ namespace
 {
 	constexpr unsigned int kErDupEntry = 1062; // ER_DUP_ENTRY: UNIQUE 위반.
 
-	constexpr unsigned int kRequiredSchemaVersion = 3; // V003: accounts.nickname 제거
+	constexpr unsigned int kRequiredSchemaVersion = 4; // V004: character_positions.
 
 	// mysql_stmt_close를 자동으로, 중간 return이 많아서 RAII로 닫는다.
 	struct StmtDeleter
@@ -60,6 +60,14 @@ namespace
 		bind.buffer_type = MYSQL_TYPE_SHORT;
 		bind.buffer = &value;
 		bind.is_unsigned = true;
+	}
+
+	// FLOAT 바인딩. 출력에서 NULL일 수 있으면 isNull을 넘긴다 (LEFT JOIN 결과).
+	void BindFloat(MYSQL_BIND& bind, float& value, bool* isNull = nullptr)
+	{
+		bind.buffer_type = MYSQL_TYPE_FLOAT;
+		bind.buffer = &value;
+		bind.is_null=isNull;
 	}
 
 	// 소멸할 때 COMMIT이 안 됐으면 ROLLBACK 한다. 중간 return이 많아서 RAII로.
@@ -194,6 +202,21 @@ void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback
 					characterListCallback(result, std::move(characters));
 				});
 		});
+}
+
+void MySqlAccountStore::SaveTownPosition(uint64_t characterId, TownPosition pos)
+{
+	// 값으로 캡쳐한다: 이 람다는 나중에 DB 스레드에서 돈다. 참조로 잡으면 그때 이미 사라진 변수를 읽는다.
+	asio::post(dbIo_, [this, characterId, pos]()
+		{
+			if (!EnsureConnected())
+			{
+				spdlog::error("[DB] town position save skipped (no connection) characterId={}", characterId);
+				return;
+			}
+			DoSaveTownPosition(characterId, pos);
+		});
+	// 돌려줄 결과가 없으므로 logicIo_로 다시 post하지 않는다.
 }
 
 AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::string& password)
@@ -487,7 +510,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 		return AuthResult::ServerError;
 	}
 
-	constexpr std::string_view sql = "SELECT character_id, slot, class_id, name, level FROM characters WHERE account_id = ? ORDER BY slot";
+	constexpr std::string_view sql = "SELECT c.character_id, c.slot, c.class_id, c.name, c.level, p.x, p.y, p.z, p.yaw FROM characters c LEFT JOIN character_positions p ON p.character_id = c.character_id AND p.zone_id = 1 WHERE c.account_id = ? ORDER BY c.slot";
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
 		spdlog::error("[DB] character list prepare failed: {}", mysql_stmt_error(stmt.get()));
@@ -518,13 +541,22 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	char nameBuf[32 * 4 + 1] = {}; // VARCHAR(32) utf8mb4: 글자당 최대 4바이트.
 	unsigned long nameLen = 0;
 	uint16_t level = 0;
+	float posX = 0.0f;
+	float posY = 0.0f;
+	float posZ = 0.0f;
+	float posYaw = 0.0f;
+	bool posNull = false;			// LEFT JOIN에서 위치 행이 없으면 true.
 
-	MYSQL_BIND result[5] = {};
+	MYSQL_BIND result[9] = {};
 	BindUInt64(result[0], characterId);
 	BindUInt8(result[1], slot);
 	BindUInt8(result[2], classId);
 	BindOutString(result[3], nameBuf, sizeof(nameBuf), nameLen);
 	BindUInt16(result[4], level);
+	BindFloat(result[5], posX, &posNull);   // ← 추가: x 하나로 행 유무 판단
+	BindFloat(result[6], posY);
+	BindFloat(result[7], posZ);
+	BindFloat(result[8], posYaw);
 
 	if (mysql_stmt_bind_result(stmt.get(), result))
 	{
@@ -549,6 +581,12 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 		info.classId = classId;
 		info.name.assign(nameBuf, nameLen);
 		info.level = level;
+
+		if (!posNull)
+		{
+			info.townPos = TownPosition{ posX,posY,posZ,posYaw };
+		}
+
 		out.push_back(std::move(info));
 	}
 
@@ -562,6 +600,43 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 
 	spdlog::info("[DB] character list accountId={} count={}", accountId, out.size());
 	return AuthResult::Ok;
+}
+
+void MySqlAccountStore::DoSaveTownPosition(uint64_t characterId, TownPosition pos)
+{
+	StmtPtr stmt(mysql_stmt_init(conn_));
+
+	if (!stmt)
+	{
+		spdlog::error("[DB] town position stmt_init failed: {}", mysql_error(conn_));
+		return;
+	}
+
+	// upsert: 첫 저장이라면 INSERT, (character_id, zone_id) 행이 있으면 UPDATE, 쿼리 하나라 원자적이다.
+	// "AS n"은 새로 넣으려던 값의 별칭 (MySQL 8.0.19+, VALUES() 함수 대체).
+	constexpr std::string_view sql =
+		"INSERT INTO character_positions (character_id, zone_id, x, y, z, yaw) VALUES (?, 1, ?, ?, ?, ?) AS n "
+		"ON DUPLICATE KEY UPDATE x= n.x, y = n.y, z = n.z, yaw = n.yaw";
+
+	MYSQL_BIND param[5] = {};
+	BindUInt64(param[0], characterId);
+	BindFloat(param[1], pos.x);
+	BindFloat(param[2], pos.y);
+	BindFloat(param[3], pos.z);
+	BindFloat(param[4], pos.yaw);
+
+	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0
+		|| mysql_stmt_bind_param(stmt.get(), param)
+		|| mysql_stmt_execute(stmt.get()) != 0)
+	{
+		// 없는 characterId면 FK 위반(1452). 이전 위치는 그대로 남는다.
+		spdlog::error("[DB] town position save failed characterId={} ({}): {}",
+			characterId, mysql_stmt_errno(stmt.get()), mysql_stmt_error(stmt.get()));
+		return;
+	}
+
+	spdlog::info("[DB] town position saved characterId={} ({:.0f}, {:.0f}, {:.0f}) yaw={:.0f}",
+		characterId, pos.x, pos.y, pos.z, pos.yaw);
 }
 
 bool MySqlAccountStore::EnsureConnected()

@@ -48,6 +48,8 @@ CREATE TABLE accounts (
 - 2026-11-29: 계정 닉네임(`nickname`) 제거 (V003). 가입은 ID + 비밀번호만 받고, 화면에 보이는 이름은 캐릭터 이름이다
   - `AuthResult::NicknameTaken = 3`은 언리얼 enum과 번호를 맞추려고 지우지 않고 비워 둔다 (번호 재사용 금지)
   - 서버는 `nickname` 필드를 무시하므로 서버를 먼저 배포하고 언리얼을 나중에 바꿔도 가입이 깨지지 않는다
+- 2026-12-18: 캐릭터 위치 테이블 `character_positions` 추가 (V004, 4-4). 키 `(character_id, zone_id)`, 값 `x`·`y`·`z`·`yaw` (FLOAT). `zone_id` 1 = 마을. 행이 없으면 저장 위치 없음
+  - 읽기는 `ListCharacters`의 `LEFT JOIN ... ON ... AND zone_id = 1`, 쓰기는 `SaveTownPosition`(`INSERT ... ON DUPLICATE KEY UPDATE`)
 
 ## 4. 데디 서버 연동
 
@@ -356,25 +358,33 @@ sequenceDiagram
 | 4 | dummy_client `worlds` 모드 (등록 거절 4종, 월드 1 전용 데디 입장, 재선택 허용·거절). 다른 월드 전용 데디 제외는 `kWorlds`에 월드가 하나라 월드를 늘릴 때 확인 | 완료 |
 | 5 | 언리얼 데디 `-WorldId=` → Register에 실어 보냄 | 완료 (EK `dd6be522`) |
 
-### 4-4. 마을 마지막 위치 저장·복원 설계 (2026-12-11 확정)
+### 4-4. 마을 마지막 위치 저장·복원 설계 (2026-12-11 확정, 2026-12-18 개정)
 
-마을을 떠난 자리를 저장해 두고, 다음에 마을에 들어올 때 그 자리에 스폰한다. 레이드를 다녀오면 레이드에 들어간 자리로 돌아온다.
+마을을 떠난 자리를 저장해 두고, 다음에 마을에 들어올 때 그 자리에 스폰한다. 레이드를 다녀오면 항상 마을의 레이드 입구 앞으로 돌아온다.
 저장 위치가 없거나 쓸 수 없으면 맵의 PlayerStart로 보낸다.
 
 #### 결정
-- 저장 위치는 MatchServer DB `characters`에 둔다. `last_x`, `last_y`, `last_z`, `last_yaw` (FLOAT, NULL 허용). NULL이면 "저장 위치 없음"(첫 접속)
+- 저장 위치는 MatchServer DB의 별도 테이블 `character_positions`에 둔다. 키는 `(character_id, zone_id)`, 값은 `x`, `y`, `z`, `yaw` (FLOAT). `zone_id` 1 = 마을. 행이 없으면 "저장 위치 없음"(첫 접속) (2026-12-18 개정)
   → 데디에는 DB가 없고 데디가 꺼지면 메모리 값도 사라진다. 위치는 캐릭터에 딸린 영구 데이터다
-- 저장 시점은 `D2S_PlayerLeft` 하나다. 본문에 선택 필드 `"pos":{"x","y","z","yaw"}`를 붙인다
-  → 로그아웃·레이드 이동·연결 끊김이 모두 데디 Logout을 지나므로 한 곳에서 처리된다. 레이드로 갈 때도 마을 Logout이 일어나 입장 지점이 저장된다
+  → 캐릭터의 고정 정보(이름·클래스·레벨)와 자주 바뀌는 상태(위치)를 나눈다. 맵이 늘면 `zone_id`만 추가하고 스키마는 그대로 둔다
+  - (12-11 원안: `characters`에 `last_x/y/z/yaw` 컬럼 추가 → 2026-12-18 위 이유로 변경)
+- 저장 시점은 `D2S_PlayerLeft` 하나다. 본문에 선택 필드 `"pos":{"x","y","z","yaw"}`를 붙인다. 저장은 `INSERT ... ON DUPLICATE KEY UPDATE`(첫 저장이면 행이 없다)
+  → 로그아웃·레이드 이동·연결 끊김이 모두 데디 Logout을 지나므로 한 곳에서 처리된다
 - 중복 접속으로 킥된 옛 접속(`SilentLeaves`)은 `PlayerLeft`를 보내지 않으므로 위치도 저장하지 않는다. 새 접속이 떠날 때 저장된다
 - 데디 비정상 종료 때는 저장되지 않는다(마지막 저장 위치로 돌아감). 주기 저장은 필요해지면 추가한다
 - MatchServer는 `pos`를 검사한다. 네 값 모두 유한한 숫자이고 `|x|,|y|,|z| ≤ 1e6`일 때만 저장, 아니면 경고 로그 후 위치만 버린다(퇴장 처리는 그대로)
   → 등록된 데디만 보내는 값이지만 데디 버그로 NaN·쓰레기 값이 DB에 남으면 매 접속이 깨진다
-- 저장은 플레이어 세션이 없어도 한다(characterId 기준 `UPDATE`). 클라가 게임을 끄면 MatchServer TCP가 먼저 끊기고 `PlayerLeft`가 나중에 올 수 있다
+- 저장은 플레이어 세션이 없어도 한다(characterId 기준). 클라가 게임을 끄면 MatchServer TCP가 먼저 끊기고 `PlayerLeft`가 나중에 올 수 있다
   → 지금 `HandleDediPlayerLeft`는 세션을 못 찾으면 무시한다. 위치 저장은 그 검사보다 앞에서 한다. 세션이 있으면 캐시(`CharacterInfo`)도 같이 갱신한다
-- 전달: 캐릭터 목록 조회(`ListCharacters`) 때 위치를 같이 읽어 `CharacterInfo`에 캐시하고, `S2D_ExpectPlayer`에 선택 필드 `"pos"`로 싣는다. 없으면 필드를 뺀다
+- 전달: 캐릭터 목록 조회(`ListCharacters`) 때 `LEFT JOIN character_positions ... zone_id = 1`로 위치를 같이 읽어 `CharacterInfo`에 캐시하고(없으면 NULL → 위치 없음), `S2D_ExpectPlayer`에 선택 필드 `"pos"`로 싣는다. 없으면 필드를 뺀다
   → 클라에는 보내지 않는다. 위치는 서버(데디)만 쓴다. 선택 필드라 옛 데디 빌드도 그대로 동작한다(4-3 worldId와 같은 이유)
-- 데디 스폰(EK): `RestartPlayer`를 오버라이드해 town 데디이고 저장 위치가 있으면 `RestartPlayerAtTransform`, 아니면 기본 경로(PlayerStart)
+- 레이드 복귀: 레이드에서 마을로 갈 때(`SendToTown(..., PlayerLocation::InRaid)`: 레이드 종료, `C2S_LeaveRaid`)는 `pos`를 싣지 않고 `"raidReturn":true`를 싣는다. 데디는 태그가 `RaidReturn`인 PlayerStart에 스폰하고, 없으면 경고 로그 후 일반 PlayerStart (2026-12-18 개정)
+  → 레이드는 방 UI로 마을 어디서든 시작할 수 있어 "떠난 자리"가 제각각이다. 돌아오는 곳을 입구 앞 한 곳으로 정한다
+  → 레이드에서 돌아오는지는 MatchServer만 안다(데디는 모른다). 그래서 서버가 표시해서 보낸다
+  - 레이드로 떠날 때의 마을 Logout도 위치를 저장하지만, 복귀 때는 쓰지 않는다. 복귀 후 마을에서 다시 떠날 때 새 위치로 덮어쓴다
+  - 게임을 다시 켰는데 재입장에 실패해 마을로 가는 경우(`FailRaidRejoin`)는 일반 접속처럼 저장 위치를 쓴다(클라 입장에서는 게임을 켜고 마을에 들어온 것)
+  - (12-11 원안: 레이드에 들어간 자리로 복귀 → 2026-12-18 위 이유로 변경)
+- 데디 스폰(EK): `RestartPlayer`를 오버라이드해 town 데디이고 저장 위치가 있으면 `RestartPlayerAtTransform`, `raidReturn`이면 `RaidReturn` 태그 PlayerStart, 아니면 기본 경로(PlayerStart)
   - 저장 위치는 `FindTeleportSpot`으로 설 수 있는지 확인한다. 실패하면 경고 로그 후 PlayerStart로 (맵 수정으로 벽 안·허공이 된 경우)
   - raid 데디는 저장 위치를 쓰지 않는다(항상 PlayerStart)
   - 저장 위치는 접속당 한 번만 쓴다(꺼내면 지운다)
@@ -390,15 +400,18 @@ sequenceDiagram
     participant D as DB
     Note over T: 퇴장 (로그아웃·레이드 이동·끊김)
     T->>M: D2S_PlayerLeft {characterId, pos?}
-    M->>D: UPDATE characters SET last_* WHERE character_id
+    M->>D: INSERT character_positions ... ON DUPLICATE KEY UPDATE
     Note over C,D: 다음 접속
     C->>M: 캐릭터 목록·선택
-    M->>D: SELECT ..., last_x, last_y, last_z, last_yaw
+    M->>D: SELECT ... LEFT JOIN character_positions (zone 1)
     C->>M: C2S_EnterTown
     M->>T: S2D_ExpectPlayer {..., pos?}
     T->>T: Arrivals[characterId]에 보관
     C->>T: 접속 (티켓)
     T->>T: RestartPlayer: 저장 위치 검사 통과 → 그 자리 / 아니면 PlayerStart
+    Note over C,D: 레이드 복귀
+    M->>T: S2D_ExpectPlayer {..., raidReturn:true}
+    T->>T: RestartPlayer: RaidReturn 태그 PlayerStart
 ```
 
 #### 실패
@@ -406,20 +419,21 @@ sequenceDiagram
 |---|---|
 | `pos` 없음 (첫 접속, 옛 데디) | 저장 안 함 / PlayerStart |
 | `pos` 값이 유한하지 않거나 범위 밖 | 경고 로그, 위치만 버림 |
-| DB UPDATE 실패 | 에러 로그, 이전 위치 유지 |
+| DB 저장 실패 | 에러 로그, 이전 위치 유지 |
 | 저장 위치에 설 수 없음 | 데디 경고 로그, PlayerStart |
+| `raidReturn`인데 `RaidReturn` 태그 PlayerStart가 없음 | 데디 경고 로그, 일반 PlayerStart |
 | PlayerStart가 차 있고 비켜 설 자리 없음 | 무작위 PlayerStart에 겹쳐 스폰 (캐릭터 이동이 밀어냄) |
 | 맵에 PlayerStart 없음 | 데디 에러 로그 (맵 설정 실수) |
 
-알려진 한계: 나가자마자 다시 들어오면 `UPDATE`보다 목록 조회가 먼저 끝나 한 번 전 위치에 설 수 있다. 세션이 살아 있는 경우는 캐시 갱신으로 막힌다.
+알려진 한계: 나가자마자 다시 들어오면 저장보다 목록 조회가 먼저 끝나 한 번 전 위치에 설 수 있다. 세션이 살아 있는 경우는 캐시 갱신으로 막힌다.
 
 #### 단계
 | 단계 | 내용 | 상태 |
 |---|---|---|
-| 1 | EK PlayerStart 대체 처리 (`ChoosePlayerStart`, `SpawnDefaultPawnAtTransform`) | 예정 |
-| 2 | DB 마이그레이션 `V004` (`last_*` 컬럼), `ListCharacters`·`CharacterInfo`에 위치, `SavePosition` | 예정 |
-| 3 | `D2S_PlayerLeft` pos 검사·저장, `S2D_ExpectPlayer` pos 전달, dummy_client 확인 | 예정 |
-| 4 | EK 데디: Logout 때 pos 전송, Arrivals에 보관, `RestartPlayer` 복원·검사 | 예정 |
+| 1 | EK PlayerStart 대체 처리 (`ChoosePlayerStart`, `SpawnDefaultPawnAtTransform`) | 완료 (EK `2024a5c2b`) |
+| 2 | DB 마이그레이션 `V004` (`character_positions`), `ListCharacters`·`CharacterInfo`에 위치, `SaveTownPosition` | 완료 (2026-12-18) |
+| 3 | `D2S_PlayerLeft` pos 검사·저장, `S2D_ExpectPlayer` pos·`raidReturn` 전달, dummy_client 확인 (`town` 8-1~8-4, `raidReturn`은 4단계 인게임에서 확인) | 완료 (2026-12-18) |
+| 4 | EK 데디: Logout 때 pos 전송, Arrivals에 보관, `RestartPlayer` 복원·검사, 마을 맵 `RaidReturn` PlayerStart | 예정 |
 
 ### 4-5. 레이드 재접속 설계 (2026-12-17 확정)
 게임을 다시 켠(크래시·강제 종료) 레이드 멤버를 마을 대신 진행 중인 레이드로 돌려보낸다.
@@ -539,7 +553,7 @@ sequenceDiagram
    - 2026-12-04: 설계 확정 (4-1). 입장 티켓 검증과 방장 위임은 6단계 1차·3차로 당겨옴
 7. (M1 이후) 결과 보고와 보상 저장(DB), 재접속(티켓 재발급)
 8. (M1 이후) 더미 클라이언트 100개 동시 접속 부하 테스트
-   - (M1 이후) 월드별 캐릭터: V004로 `characters.world_id DEFAULT 1` 추가, `UNIQUE(account_id, world_id, slot)`, 이름 중복 범위(전체/월드) 결정, 캐릭터 4개는 그 월드에 처음 들어갈 때 생성, 캐릭터 목록은 `InWorld`에서만 세션 `worldId`로 조회
+   - (M1 이후) 월드별 캐릭터: 다음 마이그레이션(V004는 4-4 위치 테이블이 씀)으로 `characters.world_id DEFAULT 1` 추가, `UNIQUE(account_id, world_id, slot)`, 이름 중복 범위(전체/월드) 결정, 캐릭터 4개는 그 월드에 처음 들어갈 때 생성, 캐릭터 목록은 `InWorld`에서만 세션 `worldId`로 조회
    - (M1 이후) 마을(같은 월드끼리 보이는 공간): 월드별로 나눌 대상은 방이 아니라 마을
 9. (M1 이후, 선택) 빠른 참가/MMR 자동매칭
 - 가장 막힐 지점: 동시성 버그, 연결 끊김 처리(큐/방/게임 중 어느 시점이든 상태가 안 꼬여야 함), 소스 빌드 엔진 세팅
