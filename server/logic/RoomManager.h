@@ -11,6 +11,8 @@
 
 constexpr size_t kMaxRoomMembers = 4;
 constexpr size_t kMaxRoomTitleLen = 64; // 한글 21자.
+constexpr size_t kMaxJoinRequest = 3;	// 한 사람이 동시에 신청할 수 있는 방 수.
+constexpr size_t kMaxRoomJoinRequests = 20; // 방 하나의 대기 목록 최대 (RoomUpdate 본문 16KB 제한).
 
 // 방 멤버 한 명. 선택할 때 세션에 저장한 캐릭터 정보를 복사해 둔다.
 struct RoomMember
@@ -32,6 +34,7 @@ struct Room
 	std::string title;
 	uint64_t hostSessionId = 0;
 	std::vector<RoomMember> members;
+	std::vector<RoomMember> joinRequests; // 방장의 응답을 기다리는 신청자, 신청 순서. Waiting일 때만 있다.
 
 	// 레이드 시작. BeginStart / ResetStart에서만 바꾼다.
 	RoomState state = RoomState::Waiting;

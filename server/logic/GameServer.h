@@ -43,6 +43,8 @@ private:
 
 	void HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleLeaveRoom(const std::shared_ptr<ISession>& session);
+	void HandleAnswerJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	void HandleCancelJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleStartRaid(const std::shared_ptr<ISession>& session);
 
@@ -69,6 +71,10 @@ private:
 	void LeaveRoom(PlayerSession& playerSession);
 	// 방 소속을 바꾸고(0 = 방 없음), 마을에 있으면 마을 데디에 알린다.
 	void SetRoomId(PlayerSession& playerSession, uint64_t roomId);
+	// 이 세션의 입장 신청을 모든 방에서 지우고 그 방들에 알린다 (방에 들어감, 끊김, 캐릭터 변경).
+	void RemoveJoinRequests(uint64_t sessionId);
+	// 방의 입장 신청을 전부 거절한다 (꽉 참, 레이드 시작, 방 사라짐).
+	void RejectAllJoinRequests(Room& room, RoomResult reason);
 	// 레이드 중(InRaid) 끊기면 방에서 빼지 않고 자리를 남긴다. 남겼으면 true, 아니면 false (호출한 쪽이 LeaveRoom).
 	// 남겼으면 레이드 데디에 S2D_Kick(reason)을 보내 게임 연결도 끊는다 (다시 켜면 재입장).
 	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession, KickReason reason);

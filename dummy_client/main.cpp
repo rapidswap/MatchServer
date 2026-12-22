@@ -475,6 +475,38 @@ bool SetupPlayer(Player& p, const std::string& id, const std::string& pw, uint64
 	return IsOk(Request(p, PacketId::C2S_SelectCharacter, { {"characterId", characterId} }, PacketId::S2C_SelectCharacterResult));
 }
 
+// 입장 신청 → 방장이 목록에서 보고 수락 → 신청자가 받은 최종 결과. 신청이 접수되지 않으면(13이 아니면) 그 응답을 그대로 돌려준다.
+// 기존 멤버는 RoomUpdate를 두 번 받는다: 신청(인원 그대로), 입장(인원 +1). 방장의 것은 앞의 하나만 여기서 읽는다
+nlohmann::json JoinApproved(Player& p, Player& host, uint64_t roomId)
+{
+	nlohmann::json resp = Request(p, PacketId::C2S_JoinRoom, { {"roomId", roomId} }, PacketId::S2C_JoinRoomResult);
+	if (ResultOf(resp) != static_cast<int>(RoomResult::JoinPending))
+	{
+		return resp;
+	}
+
+	const nlohmann::json none(nlohmann::json::value_t::discarded);
+	uint64_t characterId = 0;
+	while (characterId == 0)
+	{
+		auto pkt = RecvWithin(host, 2000);
+		if (!pkt)
+		{
+			return none;
+		}
+		if (pkt->first == static_cast<uint16_t>(PacketId::S2C_RoomUpdate) && !pkt->second["room"]["joinRequests"].empty())
+		{
+			characterId = pkt->second["room"]["joinRequests"].back().value("characterId", uint64_t{ 0 });
+		}
+	}
+	if (!IsOk(Request(host, PacketId::C2S_AnswerJoinRequest, { {"characterId", characterId}, {"accept", true} }, PacketId::S2C_AnswerJoinResult)))
+	{
+		return none;
+	}
+	auto joined = RecvWithin(p, 2000);
+	return joined && joined->first == static_cast<uint16_t>(PacketId::S2C_JoinRoomResult) ? joined->second : none;
+}
+
 void RunParty(const std::string& idPrefix, const std::string& pw)
 {
 	asio::io_context io;
@@ -511,20 +543,23 @@ void RunParty(const std::string& idPrefix, const std::string& pw)
 	}
 	const uint64_t roomId = created["room"].value("roomId", uint64_t{ 0 });
 
-	nlohmann::json joined = Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	nlohmann::json joined = JoinApproved(B, A, roomId);
 	Check(IsOk(joined) && MemberCount(joined) == 2, "B join -> result with 2 members");
 	ExpectPush(A, S2C_RoomUpdate, 2, "gets RoomUpdate (2)");
 	ExpectNothing(B, "gets no RoomUpdate for own join");
 
-	joined = Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	joined = JoinApproved(C, A, roomId);
 	Check(IsOk(joined) && MemberCount(joined) == 3, "C join -> result with 3 members");
 	ExpectPush(A, S2C_RoomUpdate, 3, "gets RoomUpdate (3)");
+	ExpectPush(B, S2C_RoomUpdate, 2, "sees C's request (still 2)");
 	ExpectPush(B, S2C_RoomUpdate, 3, "gets RoomUpdate (3)");
 
-	joined = Request(D, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	joined = JoinApproved(D, A, roomId);
 	Check(IsOk(joined) && MemberCount(joined) == 4, "D join -> result with 4 members");
 	ExpectPush(A, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
+	ExpectPush(B, S2C_RoomUpdate, 3, "sees D's request (still 3)");
 	ExpectPush(B, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
+	ExpectPush(C, S2C_RoomUpdate, 3, "sees D's request (still 3)");
 	ExpectPush(C, S2C_RoomUpdate, 4, "gets RoomUpdate (4)");
 
 	// 2) 꽉 참 / 없는 방 / 잘못된 타입. 실패는 다른 멤버에게 아무것도 안 간다
@@ -582,7 +617,7 @@ void RunParty(const std::string& idPrefix, const std::string& pw)
 	// 6) 방장 A 퇴장 → 방은 남고 B가 방장을 넘겨받는다 (DESIGN 4-2 6단계). E가 같은 방에 들어온다
 	ExpectResult(A, Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "host leaves");
 	Check(hostIs(RecvWithin(B, 2000), 1), "B gets RoomUpdate (1), now host");
-	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 0, "join B's room");
+	ExpectResult(E, JoinApproved(E, B, roomId), 0, "join B's room");
 	ExpectPush(B, S2C_RoomUpdate, 2, "gets RoomUpdate (2)");
 
 	// 7) 방은 목록에 남아 있다
@@ -832,6 +867,175 @@ void DediStatus(Player& d, DediState state, int players = 0)
 	SendOnly(d, PacketId::D2S_Status, { {"state", static_cast<int>(state)}, {"players", players} });
 }
 
+// ===== 입장 요청 (DESIGN 4-7): 신청 → 방 전원이 목록을 봄 → 방장이 수락·거절 =====
+
+// 마지막 RoomUpdate의 joinRequests에 있는 characterId들. RoomUpdate가 없으면 nullopt
+std::optional<std::vector<uint64_t>> LastJoinRequests(const Packets& packets)
+{
+	std::optional<std::vector<uint64_t>> result;
+	for (const auto& [id, j] : packets)
+	{
+		if (id != static_cast<uint16_t>(PacketId::S2C_RoomUpdate) || !j.contains("room") || !j["room"].contains("joinRequests"))
+		{
+			continue;
+		}
+		result.emplace();
+		for (const auto& request : j["room"]["joinRequests"])
+		{
+			result->push_back(request.value("characterId", uint64_t{ 0 }));
+		}
+	}
+	return result;
+}
+
+void RunJoin(const std::string& idPrefix, const std::string& pw)
+{
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+
+	std::vector<std::unique_ptr<Player>> players;
+	uint64_t cids[7] = {};
+	const char* names[] = { "A", "B", "C", "D", "E", "F", "G" };
+	for (int i = 0; i < 7; ++i)
+	{
+		auto p = std::make_unique<Player>(Player{ names[i], asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		if (!SetupPlayer(*p, idPrefix + names[i], pw, &cids[i]))
+		{
+			spdlog::error("[party] setup {} failed, stop", names[i]);
+			++g_partyFail;
+			return;
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+	Player& B = *players[1];
+	Player& C = *players[2];
+	Player& D = *players[3];
+	Player& E = *players[4];
+	Player& F = *players[5];
+	Player& G = *players[6];
+
+	using enum PacketId;
+	using Ids = std::vector<uint64_t>;
+
+	auto create = [&](Player& p) -> uint64_t
+		{
+			const nlohmann::json res = Request(p, C2S_CreateRoom, { {"title", "join test"} }, S2C_CreateRoomResult);
+			return IsOk(res) ? res["room"].value("roomId", uint64_t{ 0 }) : 0;
+		};
+	auto join = [&](Player& p, uint64_t roomId) { return Request(p, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult); };
+	auto answer = [&](Player& p, uint64_t cid, bool accept) { return Request(p, C2S_AnswerJoinRequest, { {"characterId", cid}, {"accept", accept} }, S2C_AnswerJoinResult); };
+	auto cancel = [&](Player& p, uint64_t roomId) { return Request(p, C2S_CancelJoinRequest, { {"roomId", roomId} }, S2C_CancelJoinResult); };
+	auto sees = [&](Player& p, const Ids& want, const std::string& step) { Check(LastJoinRequests(Drain(p, 200)) == want, p.name + " " + step); };
+	// 신청자에게 온 결과(45)와 그 방 번호
+	auto gotResult = [&](Player& p, int result, uint64_t roomId, const std::string& step)
+		{
+			auto pkt = RecvWithin(p, 2000);
+			Check(pkt && pkt->first == static_cast<uint16_t>(S2C_JoinRoomResult) && ResultOf(pkt->second) == result
+				&& pkt->second.value("roomId", uint64_t{ 0 }) == roomId, p.name + " " + step);
+		};
+
+	const uint64_t roomA = create(A);
+	const uint64_t roomD = create(D);
+	const uint64_t roomE = create(E);
+	const uint64_t roomF = create(F);
+	Check(roomA && roomD && roomE && roomF, "0 A, D, E, F create rooms");
+	Check(IsOk(JoinApproved(B, A, roomA)), "0 B joins A's room");
+	Drain(A, 200);
+
+	// 1) 신청은 방 전원이 본다. 신청자는 방에 들어가지 않았다
+	const nlohmann::json pending = join(C, roomA);
+	ExpectResult(C, pending, 13, "1 request -> JoinPending");
+	Check(pending.value("roomId", uint64_t{ 0 }) == roomA && !pending.contains("room"), "1 pending has roomId, no room");
+	sees(A, { cids[2] }, "1 host sees C's request");
+	sees(B, { cids[2] }, "1 member sees C's request");
+	ExpectResult(C, join(C, roomA), 13, "1 request again -> still JoinPending");
+	ExpectNothing(A, "1 duplicate request is not broadcast");
+
+	// 2) 방장이 아니면 답할 수 없다. 잘못된 필드·없는 신청
+	ExpectResult(B, answer(B, cids[2], true), 1, "2 member (not host) accepts -> InvalidRequest");
+	ExpectResult(C, answer(C, cids[2], true), 1, "2 applicant accepts itself -> InvalidRequest");
+	ExpectResult(A, Request(A, C2S_AnswerJoinRequest, { {"characterId", cids[2]}, {"accept", 1} }, S2C_AnswerJoinResult), 1, "2 accept as number -> InvalidRequest");
+	ExpectResult(A, answer(A, 999999, true), 16, "2 unknown character -> JoinRequestNotFound");
+	ExpectNothing(C, "2 C gets nothing");
+
+	// 3) 거절
+	ExpectResult(A, answer(A, cids[2], false), 0, "3 host rejects");
+	gotResult(C, 14, roomA, "3 gets JoinRejected");
+	sees(A, {}, "3 list empty");
+	sees(B, {}, "3 list empty");
+
+	// 4) 동시 신청 3개까지, 취소하면 다시 가능
+	ExpectResult(C, join(C, roomA), 13, "4 request room A");
+	ExpectResult(C, join(C, roomD), 13, "4 request room D");
+	ExpectResult(C, join(C, roomE), 13, "4 request room E");
+	ExpectResult(C, join(C, roomF), 15, "4 fourth request -> TooManyJoinRequests");
+	ExpectNothing(F, "4 F gets nothing");
+	sees(E, { cids[2] }, "4 sees C's request");
+	ExpectResult(C, cancel(C, roomE), 0, "4 cancel room E");
+	sees(E, {}, "4 list empty after cancel");
+	ExpectResult(C, cancel(C, roomE), 16, "4 cancel again -> JoinRequestNotFound");
+	ExpectResult(E, answer(E, cids[2], true), 16, "4 accept after cancel -> JoinRequestNotFound");
+	ExpectResult(C, join(C, roomF), 13, "4 request room F after cancel");
+	Drain(A, 200);
+	Drain(B, 200);
+	sees(D, { cids[2] }, "4 sees C's request");
+	sees(F, { cids[2] }, "4 sees C's request");
+
+	// 5) 수락 → 입장, 다른 방에 한 신청은 사라진다
+	ExpectResult(A, answer(A, cids[2], true), 0, "5 host accepts");
+	{
+		auto pkt = RecvWithin(C, 2000);
+		Check(pkt && pkt->first == static_cast<uint16_t>(S2C_JoinRoomResult) && IsOk(pkt->second) && MemberCount(pkt->second) == 3, "5 C joined (3 members)");
+	}
+	ExpectPush(B, S2C_RoomUpdate, 3, "5 gets RoomUpdate (3)");
+	Drain(A, 200);
+	sees(D, {}, "5 C's request gone");
+	sees(F, {}, "5 C's request gone");
+	ExpectResult(D, answer(D, cids[2], true), 16, "5 D accepts C too late -> JoinRequestNotFound");
+
+	// 6) 방장이 나가도 신청은 남고 새 방장이 답한다. 꽉 차면 나머지는 자동 거절
+	ExpectResult(G, join(G, roomA), 13, "6 G requests room A");
+	Drain(A, 200);
+	Drain(B, 200);
+	ExpectResult(A, Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "6 host A leaves");
+	sees(B, { cids[6] }, "6 new host still sees G's request");
+	ExpectResult(B, answer(B, cids[6], true), 0, "6 new host accepts G");
+	gotResult(G, 0, roomA, "6 joined");
+	ExpectResult(E, Request(E, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "6 E leaves own room");
+	ExpectResult(A, join(A, roomA), 13, "6 A requests");
+	ExpectResult(E, join(E, roomA), 13, "6 E requests");
+	Drain(B, 200);
+	ExpectResult(B, answer(B, cids[0], true), 0, "6 accept A -> room full");
+	gotResult(A, 0, roomA, "6 joined");
+	gotResult(E, 11, roomA, "6 auto rejected: RoomFull");
+	sees(B, {}, "6 list empty when full");
+
+	// 7) 방이 없어지면 자동 거절
+	ExpectResult(E, join(E, roomD), 13, "7 E requests room D");
+	Drain(D, 200);
+	ExpectResult(D, Request(D, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "7 D leaves, room gone");
+	gotResult(E, 10, roomD, "7 auto rejected: RoomNotFound");
+
+	// 8) 캐릭터를 다시 고르거나, 방을 만들거나, 끊기면 신청이 사라진다
+	ExpectResult(E, join(E, roomF), 13, "8 E requests room F");
+	sees(F, { cids[4] }, "8 sees E");
+	ExpectResult(E, Request(E, C2S_SelectCharacter, { {"characterId", cids[4]} }, S2C_SelectCharacterResult), 0, "8 E selects character");
+	sees(F, {}, "8 E's request gone after character select");
+	ExpectResult(D, join(D, roomF), 13, "8 D requests room F");
+	sees(F, { cids[3] }, "8 sees D");
+	Check(create(D) != 0, "8 D creates a room");
+	sees(F, {}, "8 D's request gone after creating a room");
+	ExpectResult(E, join(E, roomF), 13, "8 E requests room F again");
+	sees(F, { cids[4] }, "8 sees E again");
+	E.socket.close();
+	sees(F, {}, "8 E's request gone after disconnect");
+
+	spdlog::info("[party] join done: {} failed", g_partyFail);
+}
+
 void RunRaid(const std::string& idPrefix, const std::string& pw)
 {
 	auto key = LoadDediKeyForTest("config/local.json");
@@ -873,7 +1077,7 @@ void RunRaid(const std::string& idPrefix, const std::string& pw)
 	}
 	const uint64_t roomId = created["room"].value("roomId", uint64_t{ 0 });
 	const uint64_t cidA = created["room"]["members"][0].value("characterId", uint64_t{ 0 });
-	nlohmann::json joinedB = Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult);
+	nlohmann::json joinedB = JoinApproved(B, A, roomId);
 	Check(IsOk(joinedB), "B join");
 	uint64_t cidB = 0;
 	if (IsOk(joinedB))
@@ -996,7 +1200,7 @@ void RunRaid(const std::string& idPrefix, const std::string& pw)
 		Check(CancelReasonOf(a) == 1 && LastRoomState(a) == 0, "3 A gets StartCancelled(MemberLeft), Waiting");
 
 		DediStatus(d, DediState::Idle);
-		Check(IsOk(Request(B, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult)), "3 B rejoins waiting room");
+		Check(IsOk(JoinApproved(B, A, roomId)), "3 B rejoins waiting room");
 		Drain(A);
 	}
 
@@ -1409,7 +1613,7 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 		const nlohmann::json made = Request(C, C2S_CreateRoom, { {"title", "party id C"} }, S2C_CreateRoomResult);
 		const uint64_t roomC = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
 		ExpectNothing(T, "8-7 C (not in town) creates room -> dedi gets nothing");
-		Check(IsOk(Request(B, C2S_JoinRoom, { {"roomId", roomC} }, S2C_JoinRoomResult)) && roomChanged(roomC), "8-7 B joins C's room while InTown -> RoomChanged");
+		Check(IsOk(JoinApproved(B, C, roomC)) && roomChanged(roomC), "8-7 B joins C's room while InTown -> RoomChanged");
 		Check(IsOk(Request(B, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)) && roomChanged(0), "8-7 B leaves -> RoomChanged 0");
 		Drain(C, 200); // B 입장·퇴장 RoomUpdate
 		Check(IsOk(Request(C, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)), "8-7 C leaves room");
@@ -1450,9 +1654,12 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 		DediStatus(T, DediState::Idle, 0);
 		const nlohmann::json made = Request(B, C2S_CreateRoom, { {"title", "party raid"} }, S2C_CreateRoomResult);
 		const uint64_t roomId = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
-		Check(roomId != 0 && IsOk(Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult)), "8-8 B, C in a room");
+		Check(roomId != 0 && IsOk(JoinApproved(C, B, roomId)), "8-8 B, C in a room");
+		ExpectResult(A, Request(A, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 13, "8-8 A requests to join");
 		Drain(B);
 		SendNoReply(B, C2S_StartRaid, nlohmann::json::object());
+		auto rejected = RecvWithin(A, 2000);
+		Check(rejected && rejected->first == static_cast<uint16_t>(S2C_JoinRoomResult) && ResultOf(rejected->second) == 12, "8-8 raid start -> A auto rejected: RoomInGame");
 		auto alloc = RecvWithin(R, 2000);
 		const bool allocOk = alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate) && alloc->second.value("roomId", uint64_t{ 0 }) == roomId;
 		Check(allocOk, "8-8 Allocate has roomId");
@@ -1646,6 +1853,7 @@ int main(int argc, char* argv[])
 	//         selectchar <id> <password> (5-A: 캐릭터 선택 거절·성공·변경 검사)
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
+	//         join     <idPrefix> <password> (4-7: 계정 <prefix>A~G로 입장 신청·수락·거절·취소·자동 거절 검사)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -1740,6 +1948,17 @@ int main(int argc, char* argv[])
 			}
 			socket.close(); // party는 자기 연결 5개를 따로 만든다
 			RunParty(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
+		else if (mode == "join")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> join <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // join은 자기 연결 7개를 따로 만든다
+			RunJoin(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
 		else if (mode == "raid")

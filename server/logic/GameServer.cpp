@@ -81,8 +81,15 @@ namespace
 				});
 		}
 
+		nlohmann::json joinRequests = nlohmann::json::array();
+		for (const RoomMember& request : room.joinRequests)
+		{
+			joinRequests.push_back({ {"characterId", request.characterId}, {"name", request.name},
+				{"classId", request.classId}, {"level", request.level}, {"worldId", request.worldId} });
+		}
+
 		return  { {"roomId", room.roomId}, {"title", room.title}, {"state", room.state},
-			{"maxMembers", kMaxRoomMembers}, {"members", std::move(members)} };
+			{"maxMembers", kMaxRoomMembers}, {"members", std::move(members)}, {"joinRequests", std::move(joinRequests)} };
 	}
 
 	// 접속 중인(오프라인 자리가 아닌) 첫 멤버의 세션. 없으면 0.
@@ -365,6 +372,30 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_AnswerJoinRequest:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleAnswerJoinRequest(session, req);
+		break;
+	}
+
+	case PacketId::C2S_CancelJoinRequest:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleCancelJoinRequest(session, req);
+		break;
+	}
+
 	case PacketId::C2S_LeaveRoom:
 	{
 		HandleLeaveRoom(session);
@@ -405,6 +436,7 @@ void GameServer::OnDisconnected(std::shared_ptr<ISession> session)
 {
 	if (PlayerSession* playerSession = sessions_.Find(session->Id()))
 	{
+		RemoveJoinRequests(session->Id());
 		// 레이드 중(InRaid)이면 자리를 남기고(재입장용), 아니면 방에서 뺀다.
 		if (playerSession->roomId != 0 && !KeepRaidMemberOnDisconnect(*playerSession, KickReason::Disconnected))
 		{
@@ -703,6 +735,7 @@ void GameServer::HandleLogin(const std::shared_ptr<ISession>& session, const nlo
 					spdlog::info("[Logic] account {} duplicate login: kick session {} (new session {})", info.accountId, oldSessionId, sessionId);
 					// 방에서는 지금 바로 뺀다. OnDisconnected까지 기다리면 새 세션이 같은 캐릭터로 방에 들어가 두 번 들어갈 수 있다.
 					// 단, 레이드 중이면 자리는 남긴다 (게임을 다시 켠 경우 재입장용).
+					RemoveJoinRequests(oldSessionId);
 					if (!KeepRaidMemberOnDisconnect(*old, KickReason::DuplicateLogin))
 					{
 						LeaveRoom(*old);
@@ -920,6 +953,7 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 				return;
 			}
 
+			RemoveJoinRequests(sessionId); // 방장이 본 캐릭터와 다른 캐릭터가 들어가지 않게.
 			playerSession->character = std::move(*found);
 			spdlog::info("[Logic] session {} accountId={} selected character {} ({})",
 				sessionId, accountId, characterId, playerSession->character.name);
@@ -1000,27 +1034,137 @@ void GameServer::HandleJoinRoom(const std::shared_ptr<ISession>& session, const 
 	Room* room = rooms_.Find(it->get<uint64_t>());
 	if (!room)
 	{
-		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomNotFound} });
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomNotFound},{"roomId",it->get<uint64_t>()} });
 		return;
 	}
 	if (room->state != RoomState::Waiting)
 	{
-		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomInGame} });
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomInGame},{"roomId",it->get<uint64_t>()} });
 		return;
 	}
 	if (room->members.size() >= kMaxRoomMembers)
 	{
-		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomFull} });
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::RoomFull},{"roomId",it->get<uint64_t>()} });
 		return;
 	}
 
-	room->members.push_back(MakeMember(*playerSession));
-	SetRoomId(*playerSession, room->roomId);
-	spdlog::info("[Logic] session {} character {} joined room {} ({}/{})", session->Id(), playerSession->character.characterId, room->roomId, room->members.size(), kMaxRoomMembers);
-	
+	const uint64_t sessionId = session->Id();
+	const auto isMine = [sessionId](const RoomMember& request) { return request.sessionId == sessionId; };
+
+	// 이미 신청한 방이면 다시 알리지 않는다 (버튼 연타).
+	if (std::any_of(room->joinRequests.begin(), room->joinRequests.end(), isMine))
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::JoinPending},{"roomId",room->roomId} });
+		return;
+	}
+
+	size_t myRequests = 0;
+	rooms_.ForEach([&](const Room& other)
+		{
+			myRequests += std::count_if(other.joinRequests.begin(), other.joinRequests.end(), isMine);
+		});
+	if (myRequests >= kMaxJoinRequest || room->joinRequests.size() >= kMaxRoomJoinRequests)
+	{
+		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::TooManyJoinRequests},{"roomId",room->roomId} });
+		return;
+	}
+
+	room->joinRequests.push_back(MakeMember(*playerSession));
+	spdlog::info("[Logic] session {} character {} requested to join room {}", sessionId, playerSession->character.characterId, room->roomId);
+
+	SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::JoinPending},{"roomId",room->roomId} });
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
+}
+
+void GameServer::HandleAnswerJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	uint64_t characterId = 0;
+	bool accept = false;
+	const bool validFields = GetUInt(req, "characterId", UINT64_MAX, characterId) && GetBool(req, "accept", accept);
+
+	const auto reply = [&](RoomResult result)
+		{
+			SendJson(*session, PacketId::S2C_AnswerJoinResult, { {"result", result}, {"characterId", characterId} });
+		};
+
+	// 목록은 방 전원이 보지만 응답은 방장만. 클라가 버튼을 숨겨도 서버가 반드시 확인한다.
+	PlayerSession* host = sessions_.Find(session->Id());
+	Room* room = (host && host->roomId != 0) ? rooms_.Find(host->roomId) : nullptr;
+	if (!validFields || !room || room->hostSessionId != session->Id())
+	{
+		reply(RoomResult::InvalidRequest);
+		return;
+	}
+
+	auto it = std::find_if(room->joinRequests.begin(), room->joinRequests.end(),
+		[characterId](const RoomMember& request) { return request.characterId == characterId; });
+	if (it == room->joinRequests.end())
+	{
+		reply(RoomResult::JoinRequestNotFound);
+		return;
+	}
+
+	// 신청할 때 한 검사를 다시 한다. 그 사이 방 상태가 바뀌었을 수 있다.
+	if (accept && room->state != RoomState::Waiting)
+	{
+		reply(RoomResult::RoomInGame);
+		return;
+	}
+	if (accept && room->members.size() >= kMaxRoomMembers)
+	{
+		reply(RoomResult::RoomFull);
+		return;
+	}
+
+	const uint64_t applicantSessionId = it->sessionId;
+	room->joinRequests.erase(it); // 여기서부터 it은 무효.
+
+	PlayerSession* applicant = sessions_.Find(applicantSessionId);
+	const bool applicantValid = applicant && !applicant->disconnecting && CanUseRoom(*applicant) && applicant->roomId == 0;
+	if (!applicantValid || !accept)
+	{
+		if (applicantValid)
+		{
+			SendJson(*applicant->session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::JoinRejected},{"roomId",room->roomId} });
+		}
+		spdlog::info("[Logic] room {} join request of character {} removed (accept={})", room->roomId, characterId, accept);
+		reply(applicantValid ? RoomResult::Ok : RoomResult::JoinRequestNotFound);
+		BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
+		return;
+	}
+
+	room->members.push_back(MakeMember(*applicant));
+	SetRoomId(*applicant, room->roomId); // 다른 방에 한 신청도 여기서 지워진다.
+	spdlog::info("[Logic] session {} character {} joined room {} ({}/{})", applicantSessionId, characterId, room->roomId, room->members.size(), kMaxRoomMembers);
+
 	const nlohmann::json roomJson = RoomToJson(*room);
-	SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::Ok},{"room",roomJson} }); // 본인 먼저
-	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",roomJson} }, session->Id()); // 들어온 본인은 제외.
+	SendJson(*applicant->session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::Ok},{"roomId",room->roomId},{"room",roomJson} });
+	reply(RoomResult::Ok);
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",roomJson} }, applicantSessionId); // 들어온 본인은 제외.
+
+	if (room->members.size() >= kMaxRoomMembers)
+	{
+		RejectAllJoinRequests(*room, RoomResult::RoomFull);
+	}
+}
+
+void GameServer::HandleCancelJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	uint64_t roomId = 0;
+	RoomResult result = RoomResult::InvalidRequest;
+
+	if (GetUInt(req, "roomId", UINT64_MAX, roomId))
+	{
+		result = RoomResult::JoinRequestNotFound;
+		const uint64_t sessionId = session->Id();
+		Room* room = rooms_.Find(roomId);
+		if (room && std::erase_if(room->joinRequests, [sessionId](const RoomMember& request) { return request.sessionId == sessionId; }) > 0)
+		{
+			result = RoomResult::Ok;
+			BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
+		}
+	}
+	SendJson(*session, PacketId::S2C_CancelJoinResult, { {"result",result},{"roomId",roomId} });
 }
 
 void GameServer::HandleLeaveRoom(const std::shared_ptr<ISession>& session)
@@ -1095,6 +1239,7 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 		AllocateRaidToDedi(*room, *dedi, *dediSession->session);
 		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
 		BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
+		RejectAllJoinRequests(*room, RoomResult::RoomInGame);
 		return;
 	}
 
@@ -1126,6 +1271,7 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 
 	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
 	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
+	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
 }
 
 void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)
@@ -1787,9 +1933,44 @@ void GameServer::SaveTownPositionFrom(const DediInfo& dedi, uint64_t characterId
 		});
 }
 
+void GameServer::RemoveJoinRequests(uint64_t sessionId)
+{
+	rooms_.ForEach([&](Room& room)
+		{
+			const size_t removed = std::erase_if(room.joinRequests,
+				[sessionId](const RoomMember& request) { return request.sessionId == sessionId; });
+			if (removed > 0)
+			{
+				BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} });
+			}
+		});
+}
+
+void GameServer::RejectAllJoinRequests(Room& room, RoomResult reason)
+{
+	if (room.joinRequests.empty())
+	{
+		return;
+	}
+
+	for (const RoomMember& request : room.joinRequests)
+	{
+		if (PlayerSession* applicant = sessions_.Find(request.sessionId); applicant && !applicant->disconnecting)
+		{
+			SendJson(*applicant->session, PacketId::S2C_JoinRoomResult, { {"result", reason}, {"roomId", room.roomId} });
+		}
+	}
+	room.joinRequests.clear();
+	BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} });
+}
+
 void GameServer::SetRoomId(PlayerSession& playerSession, uint64_t roomId)
 {
 	playerSession.roomId = roomId;
+	if (roomId != 0)
+	{
+		RemoveJoinRequests(playerSession.session->Id()); // 방에 들어갔으니 다른 방에 한 신청은 지운다.
+	}
 
 	// 마을에 있거나 가는 중이면 데디에도 알린다 (파티 구분용). TownPending도 같은 연결이라 ExpectPlayer 뒤에 도착한다.
 	// 그 밖에는 다음 입장 때 ExpectPlayer·Allocate에 실린다.
@@ -1843,6 +2024,7 @@ void GameServer::LeaveRoom(PlayerSession& playerSession)
 			ResetStart(*room);
 		}
 		spdlog::info("[Logic] room {} closed (last member session {} left)", roomId, sessionId);
+		RejectAllJoinRequests(*room, RoomResult::RoomNotFound);
 		rooms_.Remove(roomId); // 여기서부터 room은 무효.
 		return;
 	}
@@ -1996,6 +2178,7 @@ void GameServer::RemoveDisconnectedMembers(uint64_t dediSessionId)
 		if (Room* room = rooms_.Find(roomId))
 		{
 			ResetStart(*room); // 데디 역링크 정리
+			RejectAllJoinRequests(*room, RoomResult::RoomNotFound);
 		}
 		rooms_.Remove(roomId);
 		spdlog::info("[Logic] room {} closed (only offline members left)", roomId);
@@ -2038,6 +2221,7 @@ bool GameServer::TryRejoinRaid(PlayerSession& playerSession)
 		foundRoom->hostSessionId = sessionId; // 접속한 사람이 없던 방이면 돌아온 사람이 방장.
 	}
 	playerSession.roomId = foundRoom->roomId;
+	RemoveJoinRequests(sessionId); // SetRoomId를 거치지 않으므로 여기서 직접.
 
 	// 돌아갈 레이드 데디가 아직 레이드 중이어야 재입장한다. 아니면 파티에 포함된 채 마을로 (호출한 쪽이 SendToTown).
 	DediInfo* dedi = (raidDediSessionId != 0) ? dedis_.Find(raidDediSessionId) : nullptr;

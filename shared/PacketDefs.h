@@ -46,13 +46,14 @@ enum class PacketId : uint16_t
 	S2C_RoomListResult			= 41, // {"result":0, "rooms":[{"roomId":1,"title":"...","hostName":"...","memberCount":1, "maxMembers":4}]}
 	C2S_CreateRoom				= 42, // {"title":"..."} (1~64바이트).
 	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","state":0,"maxMembers":4,
-	                                  // "members":[{"characterId":21,"name":"...","classId":1,"level":1,"worldId":1,"isHost":true}]}}
+	                                  // "members":[{"characterId":21,"name":"...","classId":1,"level":1,"worldId":1,"isHost":true}],
+	                                  // "joinRequests":[{"characterId":22,"name":"...","classId":1,"level":1,"worldId":1}]}}
 	
 	C2S_JoinRoom				= 44, // {"roomId":1}
-	S2C_JoinRoomResult			= 45, // {"result":0, "room":{...}}  (실패: 1 상태·필드, 10 없는 방, 11 꽉 참)
+	S2C_JoinRoomResult			= 45, // {"result":0,"roomId":1,"room":{...}}  room은 Ok일 때만. 신청하면 13(대기 중)이 먼저 오고, 나중에 0 또는 거절 사유가 온다
 	C2S_LeaveRoom				= 46,
 	S2C_LeaveRoomResult			= 47, // {"result":0}  (방에 없으면 1)
-	S2C_RoomUpdate				= 48, // {"room":{...}}  인원이 바뀌면 "남아 있는 다른 멤버"에게. 요청한 본인은 Result로 받는다
+	S2C_RoomUpdate				= 48, // {"room":{...}}  인원·입장 신청이 바뀌면 "남아 있는 다른 멤버"에게. 요청한 본인은 Result로 받는다
 	S2C_RoomClosed				= 49, // {"roomId":1}  방장이 나가서 해산됨 → 남은 멤버에게. 받은 클라는 방 밖 상태로
 
 	// 레이드 시작 (방장만).
@@ -69,6 +70,13 @@ enum class PacketId : uint16_t
 	C2S_TownEnterFailed			= 62,
 	C2S_LeaveRaid				= 63,
 	C2S_EnterTown				= 64, //  캐릭터 선택 후 마을 입장 요청 -> TravelToTown 또는 TownEnterFailed.	
+
+	// 방 입장 요청 (방장 승인제). 신청은 C2S_JoinRoom(44), 신청자가 받는 결과는 전부 S2C_JoinRoomResult(45).
+	// 대기 목록은 방 JSON의 "joinRequests"로 방 전원에게 간다 (S2C_RoomUpdate).
+	C2S_AnswerJoinRequest		= 70, // {"characterId":1,"accept":true}  방장만
+	S2C_AnswerJoinResult		= 71, // {"result":0,"characterId":1}
+	C2S_CancelJoinRequest		= 72, // {"roomId":1}
+	S2C_CancelJoinResult		= 73, // {"result":0,"roomId":1}
 
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId","ip","port","build","key","role":"raid|town","worldId":0(선택, town만 0이 아닐 수 있음)}
@@ -110,6 +118,10 @@ enum class RoomResult : uint8_t
 	RoomNotFound			= 10, // 5-C
 	RoomFull				= 11, // 5-C
 	RoomInGame				= 12, // 시작 중, 레이드 중인 방에 입장.
+	JoinPending				= 13, // 신청 접수, 방장 응답 대기 중.
+	JoinRejected			= 14, // 방장이 거절.
+	TooManyJoinRequests		= 15, // 동시 신청 3개 초과, 또는 방의 대기 목록이 가득 참.
+	JoinRequestNotFound		= 16, // 수락·거절·취소할 신청이 없음 (이미 취소했거나 끊김).
 };
 
 // 데디 상태. 언리얼 데디 쪽과 번호를 맞춘다.(D2S_Status의 "state").

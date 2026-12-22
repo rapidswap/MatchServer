@@ -533,6 +533,71 @@ sequenceDiagram
 - 호환: `roomId`가 없으면(옛 MatchServer) 데디는 0으로 둔다. 205를 모르는 옛 데디는 경고 로그만 남긴다
 - 확인: dummy_client `town` 8-7(생성·입장·퇴장), 8-8(Allocate·재입장·마을 복귀)
 
+### 4-7. 방 입장 요청: 방장 승인제 (2026-12-22)
+`C2S_JoinRoom`(44)은 바로 입장이 아니라 **신청**이다. 신청 목록은 방에 있는 모두가 보고, 방장만 수락·거절한다.
+
+#### 결정
+- 모든 방이 승인제다 (자유 입장 방은 없다)
+- 방장이 답하지 않으면 계속 대기한다 (시간 제한 없음) → 신청자가 직접 취소할 수 있어야 한다
+- 한 사람이 동시에 신청할 수 있는 방은 3개(`kMaxJoinRequest`), 방 하나의 대기 목록은 20명(`kMaxRoomJoinRequests`)까지
+  → 대기에 시간 제한이 없어 목록이 끝없이 늘 수 있는데, 목록이 실리는 패킷 본문은 16KB까지다
+- 방장이 바뀌면 새 방장이 대기 목록을 그대로 이어받는다
+- 대기 목록은 방 JSON의 `joinRequests`로 보낸다. "추가됨·삭제됨" 패킷을 따로 두지 않고 바뀔 때마다 `S2C_RoomUpdate`(48)로 전체 목록을 보낸다
+  → 늦게 들어온 멤버와 새 방장에게 목록을 다시 보내는 처리가 필요 없고, 마지막 하나만 받아도 맞다
+- 신청은 `Room::joinRequests`에만 저장한다. 세션에는 두지 않는다 (두 곳에 두면 어긋날 수 있다). 신청 개수는 방을 훑어서 센다
+- 방장 여부, 방 상태, 인원은 **수락할 때 다시** 검사한다. 신청과 수락 사이에 바뀔 수 있다
+
+#### 시퀀스
+```mermaid
+sequenceDiagram
+    participant A as 신청자
+    participant S as MatchServer
+    participant R as 방 전원 (방장 포함)
+    A->>S: C2S_JoinRoom {roomId}
+    S->>A: S2C_JoinRoomResult {13 JoinPending, roomId}
+    S->>R: S2C_RoomUpdate (joinRequests에 추가)
+    R->>S: C2S_AnswerJoinRequest {characterId, accept} (방장만)
+    alt 수락
+        S->>A: S2C_JoinRoomResult {0, roomId, room}
+        S->>R: S2C_AnswerJoinResult (방장), S2C_RoomUpdate (멤버 추가, 신청 제거)
+    else 거절
+        S->>A: S2C_JoinRoomResult {14 JoinRejected, roomId}
+        S->>R: S2C_AnswerJoinResult (방장), S2C_RoomUpdate (신청 제거)
+    end
+```
+
+#### 패킷
+| 패킷 | 본문 | 비고 |
+|---|---|---|
+| `C2S_JoinRoom` 44 | `{"roomId"}` | 신청 |
+| `S2C_JoinRoomResult` 45 | `{"result","roomId","room"}` | 신청 하나에 두 번 온다: 13(대기) → 0 또는 거절 사유. `room`은 0일 때만. 여러 방에 신청하므로 `roomId`로 구분한다 (`InvalidRequest`에는 없음) |
+| `C2S_AnswerJoinRequest` 70 | `{"characterId","accept"}` | 방장만 |
+| `S2C_AnswerJoinResult` 71 | `{"result","characterId"}` | 1 방장 아님·필드 오류, 11 꽉 참, 12 시작함, 16 없는 신청 |
+| `C2S_CancelJoinRequest` 72 | `{"roomId"}` | 신청자가 취소 |
+| `S2C_CancelJoinResult` 73 | `{"result","roomId"}` | 16 없는 신청 |
+
+`RoomResult` 추가: `JoinPending 13`, `JoinRejected 14`, `TooManyJoinRequests 15`, `JoinRequestNotFound 16`
+
+#### 신청이 사라지는 경우
+| 상황 | 신청자가 받는 결과 | 처리 |
+|---|---|---|
+| 방이 꽉 참 | `RoomFull(11)` | `RejectAllJoinRequests` |
+| 레이드 시작 | `RoomInGame(12)` | `RejectAllJoinRequests` |
+| 방이 없어짐 | `RoomNotFound(10)` | `RejectAllJoinRequests` |
+| 신청자가 다른 방에 들어가거나 방을 만듦, 끊김, 중복 로그인, 캐릭터 다시 선택 | 없음 | `RemoveJoinRequests` (모든 방에서) |
+
+- 같은 방에 다시 신청하면 13만 다시 보내고 방에는 알리지 않는다
+- 시작이 취소돼 방이 `Waiting`으로 돌아와도 거절된 신청은 돌아오지 않는다. 다시 신청한다
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | MatchServer: 신청·수락·거절·취소, dummy_client `join` | 구현 (2026-12-22) |
+| 2 | 언리얼: `EKNetSubsystem` 요청·응답, 콘솔 명령 | 예정 |
+| 3 | 언리얼 UI: 방의 신청 목록과 방장의 수락·거절 버튼, 신청자의 대기 표시 | 예정 |
+
+**배포 주의**: 13을 모르는 옛 클라는 방에 들어갈 수 없다. 2·3단계가 들어간 클라와 함께 배포한다.
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
@@ -548,6 +613,7 @@ sequenceDiagram
   - 40~49: 방 목록·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
   - 50~57: 레이드 시작 (6단계, 4-1)
   - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
+  - 70~73: 방 입장 요청 답하기·취소 (4-7). 신청과 결과는 44·45를 쓴다
 
 ## 6. 구현 순서
 
