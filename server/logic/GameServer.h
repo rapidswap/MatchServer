@@ -67,6 +67,8 @@ private:
 
 	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게 따로 응답하지 않는다 (시작 중이면 CancelStart의 StartCancelled는 본인도 받는다).
 	void LeaveRoom(PlayerSession& playerSession);
+	// 방 소속을 바꾸고(0 = 방 없음), 마을에 있으면 마을 데디에 알린다.
+	void SetRoomId(PlayerSession& playerSession, uint64_t roomId);
 	// 레이드 중(InRaid) 끊기면 방에서 빼지 않고 자리를 남긴다. 남겼으면 true, 아니면 false (호출한 쪽이 LeaveRoom).
 	// 남겼으면 레이드 데디에 S2D_Kick(reason)을 보내 게임 연결도 끊는다 (다시 켜면 재입장).
 	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession, KickReason reason);

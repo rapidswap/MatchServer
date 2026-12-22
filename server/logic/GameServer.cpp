@@ -975,8 +975,8 @@ void GameServer::HandleCreateRoom(const std::shared_ptr<ISession>& session, cons
 	}
 
 	Room& room = rooms_.Create(std::move(title), MakeMember(*playerSession));
-	playerSession->roomId = room.roomId;
-	
+	SetRoomId(*playerSession, room.roomId);
+
 	spdlog::info("[Logic] session {} character {} created room {}", session->Id(), playerSession->character.characterId, room.roomId);
 	SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::Ok},{"room",RoomToJson(room)}});
 }
@@ -1015,7 +1015,7 @@ void GameServer::HandleJoinRoom(const std::shared_ptr<ISession>& session, const 
 	}
 
 	room->members.push_back(MakeMember(*playerSession));
-	playerSession->roomId = room->roomId;
+	SetRoomId(*playerSession, room->roomId);
 	spdlog::info("[Logic] session {} character {} joined room {} ({}/{})", session->Id(), playerSession->character.characterId, room->roomId, room->members.size(), kMaxRoomMembers);
 	
 	const nlohmann::json roomJson = RoomToJson(*room);
@@ -1787,14 +1787,32 @@ void GameServer::SaveTownPositionFrom(const DediInfo& dedi, uint64_t characterId
 		});
 }
 
+void GameServer::SetRoomId(PlayerSession& playerSession, uint64_t roomId)
+{
+	playerSession.roomId = roomId;
+
+	// 마을에 있거나 가는 중이면 데디에도 알린다 (파티 구분용). TownPending도 같은 연결이라 ExpectPlayer 뒤에 도착한다.
+	// 그 밖에는 다음 입장 때 ExpectPlayer·Allocate에 실린다.
+	if (playerSession.location != PlayerLocation::TownPending && playerSession.location != PlayerLocation::InTown)
+	{
+		return;
+	}
+	PlayerSession* townSession = sessions_.Find(playerSession.townDediSessionId);
+	if (townSession && !townSession->disconnecting)
+	{
+		SendJson(*townSession->session, PacketId::S2D_RoomChanged,
+			{ {"characterId", playerSession.character.characterId}, {"roomId", roomId} });
+	}
+}
+
 void GameServer::LeaveRoom(PlayerSession& playerSession)
 {
 	const uint64_t roomId = playerSession.roomId;
-	playerSession.roomId = 0; // 방이 이미 없어도 세션은 방 밖 상태로.
 	if (roomId == 0)
 	{
 		return;
 	}
+	SetRoomId(playerSession, 0); // 방이 이미 없어도 세션은 방 밖 상태로.
 
 	Room* room = rooms_.Find(roomId);
 	if (!room)
@@ -2042,7 +2060,7 @@ bool GameServer::TryRejoinRaid(PlayerSession& playerSession)
 	const CharacterInfo& character = playerSession.character;
 	SendJson(*dediSession->session, PacketId::S2D_ExpectPlayer, { {"ticket", playerSession.rejoinTicket}, {"characterId", character.characterId},
 		{"accountId", playerSession.accountId}, {"classId", character.classId},
-		{"name", character.name}, {"expireSec", kTicketExpireSec} });
+		{"name", character.name}, {"expireSec", kTicketExpireSec}, {"roomId", playerSession.roomId} });
 
 	spdlog::info("[Raid] session {} character {} rejoin -> raid serverId={} matchId={} expect sent", sessionId, characterId, dedi->serverId, playerSession.raidMatchId);
 	BroadcastRoom(*foundRoom, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*foundRoom)} });
@@ -2277,7 +2295,7 @@ void GameServer::AllocateRaidToDedi(Room& room, DediInfo& dedi, ISession& dediSe
 	}
 
 	SendJson(dediSession, PacketId::S2D_Allocate,
-		{ {"matchId", room.matchId}, {"expireSec", kTicketExpireSec}, {"players", std::move(players)} });
+		{ {"matchId", room.matchId}, {"roomId", room.roomId}, {"expireSec", kTicketExpireSec}, {"players", std::move(players)} });
 }
 
 void GameServer::ResetStart(Room& room)
@@ -2400,7 +2418,7 @@ void GameServer::SendToTown(PlayerSession& playerSession, PlayerLocation fallbac
 	const CharacterInfo& character = playerSession.character;
 	nlohmann::json expect = { {"ticket", playerSession.townTicket}, {"characterId", character.characterId},
 		{"accountId", playerSession.accountId}, {"classId", character.classId},
-		{"name", character.name}, {"expireSec", kTicketExpireSec} };
+		{"name", character.name}, {"expireSec", kTicketExpireSec}, {"roomId", playerSession.roomId} }; // 레이드에서 돌아오면 방(파티)이 유지된다
 
 	// fallbackLocation == InRaid: 레이드 종료, C2S_LeaveRaid로 레이드에서 돌아오는 경우만 해당한다.
 	const bool bRaidReturn = fallbackLocation == PlayerLocation::InRaid;

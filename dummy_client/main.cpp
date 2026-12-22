@@ -552,24 +552,47 @@ void RunParty(const std::string& idPrefix, const std::string& pw)
 	ExpectPush(A, S2C_RoomUpdate, 2, "gets RoomUpdate after C disconnected (2)");
 	ExpectPush(B, S2C_RoomUpdate, 2, "gets RoomUpdate after C disconnected (2)");
 
-	// 6) 방장 A 퇴장 → B가 RoomClosed. B는 바로 새 방을 만들 수 있고 E가 들어온다
+	// B가 방장인 RoomUpdate인가
+	auto hostIs = [](const std::optional<std::pair<uint16_t, nlohmann::json>>& pkt, int members)
+		{
+			if (!pkt || pkt->first != static_cast<uint16_t>(S2C_RoomUpdate) || MemberCount(pkt->second) != members)
+			{
+				return false;
+			}
+			return pkt->second["room"]["members"][0].value("isHost", false);
+		};
+	// 목록에 이 방이 있는가 (다른 테스트의 방이 있을 수 있어 개수는 보지 않는다)
+	auto listed = [&](Player& p, uint64_t id)
+		{
+			const nlohmann::json list = Request(p, C2S_RoomList, nlohmann::json::object(), S2C_RoomListResult);
+			if (!IsOk(list))
+			{
+				return -1;
+			}
+			for (const auto& room : list["rooms"])
+			{
+				if (room.value("roomId", uint64_t{ 0 }) == id)
+				{
+					return 1;
+				}
+			}
+			return 0;
+		};
+
+	// 6) 방장 A 퇴장 → 방은 남고 B가 방장을 넘겨받는다 (DESIGN 4-2 6단계). E가 같은 방에 들어온다
 	ExpectResult(A, Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "host leaves");
-	ExpectPush(B, S2C_RoomClosed, -1, "gets RoomClosed");
-	nlohmann::json bRoom = Request(B, C2S_CreateRoom, { {"title", "B의 방"} }, S2C_CreateRoomResult);
-	ExpectResult(B, bRoom, 0, "create after room closed");
-	const uint64_t bRoomId = IsOk(bRoom) ? bRoom["room"].value("roomId", uint64_t{ 0 }) : 0;
-	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", bRoomId} }, S2C_JoinRoomResult), 0, "join B's room");
+	Check(hostIs(RecvWithin(B, 2000), 1), "B gets RoomUpdate (1), now host");
+	ExpectResult(E, Request(E, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 0, "join B's room");
 	ExpectPush(B, S2C_RoomUpdate, 2, "gets RoomUpdate (2)");
 
-	// 7) 목록에는 B의 방 하나만 남아야 한다 (A·D 방은 해산됨)
-	nlohmann::json list = Request(A, C2S_RoomList, nlohmann::json::object(), S2C_RoomListResult);
-	Check(IsOk(list) && list["rooms"].size() == 1 && list["rooms"][0].value("roomId", uint64_t{ 0 }) == bRoomId,
-		"A room list has only B's room");
+	// 7) 방은 목록에 남아 있다
+	Check(listed(A, roomId) == 1, "A room list still has the room");
 
-	// 8) 방장 B 연결 끊김 → E가 RoomClosed
+	// 8) 방장 B 연결 끊김 → E가 방장. 마지막 E가 나가면 방이 없어진다
 	B.socket.close();
-	ExpectPush(E, S2C_RoomClosed, -1, "gets RoomClosed after host disconnected");
-	ExpectResult(E, Request(E, C2S_RoomList, nlohmann::json::object(), S2C_RoomListResult), 0, "room list after all closed");
+	Check(hostIs(RecvWithin(E, 2000), 1), "E gets RoomUpdate (1), now host after B disconnected");
+	ExpectResult(E, Request(E, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult), 0, "last member leaves");
+	Check(listed(E, roomId) == 0, "room gone after last member left");
 
 	spdlog::info("[party] done: {} failed", g_partyFail);
 }
@@ -885,8 +908,9 @@ void RunRaid(const std::string& idPrefix, const std::string& pw)
 		auto alloc = RecvWithin(d, 2000);
 		const bool allocOk = alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate)
 			&& alloc->second.value("matchId", uint64_t{ 0 }) > 0 && alloc->second["players"].size() == 2
-			&& IsHexTicket(alloc->second["players"][0]["ticket"]) && IsHexTicket(alloc->second["players"][1]["ticket"]);
-		Check(allocOk, "1 dedi gets Allocate (2 players, 32-hex tickets)");
+			&& IsHexTicket(alloc->second["players"][0]["ticket"]) && IsHexTicket(alloc->second["players"][1]["ticket"])
+			&& alloc->second.value("roomId", uint64_t{ 0 }) == roomId;
+		Check(allocOk, "1 dedi gets Allocate (2 players, 32-hex tickets, roomId)");
 		if (!allocOk)
 		{
 			return;
@@ -1353,6 +1377,125 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 		SendNoReply(C, C2S_TownEnterFailed, nlohmann::json::object()); // 11에서 C가 다시 요청할 수 있게 위치를 푼다
 		ExpectNothing(C, "8-6 no reply to TownEnterFailed");
 	}
+
+	// 8-7) 파티 구분 (roomId): 입장 때 ExpectPlayer에, 마을에 있는 동안 바뀌면 RoomChanged(205)로. B로 한다
+	{
+		auto roomChanged = [&](uint64_t wantRoomId)
+			{
+				auto pkt = RecvWithin(T, 2000);
+				return pkt && pkt->first == static_cast<uint16_t>(S2D_RoomChanged)
+					&& pkt->second.value("characterId", uint64_t{ 0 }) == cids[1]
+					&& pkt->second.value("roomId", UINT64_MAX) == wantRoomId;
+			};
+		auto createRoom = [&]() -> uint64_t
+			{
+				const nlohmann::json res = Request(B, C2S_CreateRoom, { {"title", "party id"} }, S2C_CreateRoomResult);
+				return IsOk(res) ? res["room"].value("roomId", uint64_t{ 0 }) : 0;
+			};
+
+		DediStatus(T, DediState::Idle, 0);
+		EnterTown(B);
+		auto expect = RecvExpectPlayer(T);
+		Check(expect && expect->value("roomId", UINT64_MAX) == 0, "8-7 B without room -> ExpectPlayer roomId 0");
+		TownAck(T, cids[1], true);
+		Check(TownResultOf(B) == 0, "8-7 B TravelToTown");
+
+		uint64_t room = createRoom();
+		Check(room != 0 && roomChanged(room), "8-7 create room while TownPending -> RoomChanged");
+		Check(IsOk(Request(B, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)) && roomChanged(0), "8-7 leave room -> RoomChanged 0");
+
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[1]} });
+		ExpectNothing(B, "8-7 B gets nothing on Joined");
+		const nlohmann::json made = Request(C, C2S_CreateRoom, { {"title", "party id C"} }, S2C_CreateRoomResult);
+		const uint64_t roomC = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+		ExpectNothing(T, "8-7 C (not in town) creates room -> dedi gets nothing");
+		Check(IsOk(Request(B, C2S_JoinRoom, { {"roomId", roomC} }, S2C_JoinRoomResult)) && roomChanged(roomC), "8-7 B joins C's room while InTown -> RoomChanged");
+		Check(IsOk(Request(B, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)) && roomChanged(0), "8-7 B leaves -> RoomChanged 0");
+		Drain(C, 200); // B 입장·퇴장 RoomUpdate
+		Check(IsOk(Request(C, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)), "8-7 C leaves room");
+		ExpectNothing(T, "8-7 C leaves room -> dedi gets nothing");
+
+		SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[1]} });
+		ExpectNothing(B, "8-7 B gets nothing on Left");
+	}
+
+	// 8-8) 레이드: Allocate·재입장·마을 복귀에 같은 roomId, 복귀는 raidReturn (저장 위치가 있는 C도 pos 없이). B 방장, C 멤버
+	{
+		auto raidOpt = RegisterTestDedi(io, "raidDedi2", *key, "raid");
+		Check(raidOpt.has_value(), "8-8 raid dedi registered");
+		if (!raidOpt)
+		{
+			return;
+		}
+		Player& R = *raidOpt;
+		auto inGame = [&](int players) // phase 0 = 정비소: 전투 중이 아니라 각자 나갈 수 있다
+			{
+				SendOnly(R, D2S_Status, { {"state", static_cast<int>(DediState::InGame)}, {"players", players}, {"phase", 0} });
+				DediStatus(T, DediState::Idle, 0);
+			};
+		auto returnedToTown = [&](Player& p, uint64_t cid, uint64_t roomId, const std::string& tag)
+			{
+				SendNoReply(p, C2S_LeaveRaid, nlohmann::json::object());
+				auto expect = RecvExpectPlayer(T);
+				Check(expect && expect->value("characterId", uint64_t{ 0 }) == cid && expect->value("roomId", uint64_t{ 0 }) == roomId
+					&& expect->value("raidReturn", false) && !expect->contains("pos"), tag + " LeaveRaid -> ExpectPlayer raidReturn + roomId, no pos");
+				TownAck(T, cid, true);
+				Check(FindPacket(Drain(p), S2C_TravelToTown) != nullptr, tag + " TravelToTown");
+				SendOnly(T, D2S_PlayerJoined, { {"characterId", cid} });
+				SendOnly(T, D2S_PlayerLeft, { {"characterId", cid} });
+				Drain(p, 200);
+			};
+
+		DediStatus(R, DediState::Idle, 0);
+		DediStatus(T, DediState::Idle, 0);
+		const nlohmann::json made = Request(B, C2S_CreateRoom, { {"title", "party raid"} }, S2C_CreateRoomResult);
+		const uint64_t roomId = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+		Check(roomId != 0 && IsOk(Request(C, C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult)), "8-8 B, C in a room");
+		Drain(B);
+		SendNoReply(B, C2S_StartRaid, nlohmann::json::object());
+		auto alloc = RecvWithin(R, 2000);
+		const bool allocOk = alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate) && alloc->second.value("roomId", uint64_t{ 0 }) == roomId;
+		Check(allocOk, "8-8 Allocate has roomId");
+		if (!allocOk)
+		{
+			return;
+		}
+		SendNoReply(R, D2S_AllocateAck, { {"matchId", alloc->second["matchId"]}, {"ok", true} });
+		Check(FindPacket(Drain(B), S2C_TravelToRaid) != nullptr, "8-8 B TravelToRaid");
+		inGame(2);
+		Drain(B);
+		Drain(C);
+
+		// B가 게임을 끔 → 다시 로그인 → 레이드 재입장 요청에 roomId
+		B.socket.close();
+		auto kick = RecvWithin(R, 2000);
+		Check(kick && kick->first == static_cast<uint16_t>(S2D_Kick), "8-8 B disconnected in raid -> raid dedi gets Kick");
+		B.socket = asio::ip::tcp::socket(io);
+		asio::connect(B.socket, endpoints);
+		inGame(1);
+		Check(SetupPlayer(B, idPrefix + names[1], pw), "8-8 B logs in again");
+		EnterTown(B);
+		auto rejoin = RecvExpectPlayer(R);
+		Check(rejoin && rejoin->value("characterId", uint64_t{ 0 }) == cids[1] && rejoin->value("roomId", uint64_t{ 0 }) == roomId, "8-8 raid rejoin ExpectPlayer has roomId");
+		TownAck(R, cids[1], true);
+		Check(FindPacket(Drain(B), S2C_TravelToRaid) != nullptr, "8-8 B TravelToRaid again");
+		SendOnly(R, D2S_PlayerJoined, { {"characterId", cids[1]} });
+		inGame(2);
+		Drain(B);
+		Drain(C);
+
+		returnedToTown(C, cids[2], roomId, "8-8 C");
+		inGame(1);
+		returnedToTown(B, cids[1], roomId, "8-8 B");
+		DediStatus(R, DediState::Idle, 0);
+		Drain(B);
+		Drain(C, 200);
+		SendNoReply(B, C2S_LeaveRoom, nlohmann::json::object());
+		SendNoReply(C, C2S_LeaveRoom, nlohmann::json::object());
+		Drain(B);
+		Drain(C);
+		ExpectNothing(T, "8-8 leaving room outside town -> town dedi gets nothing");
+	} // 여기서 raid 데디 연결을 닫는다
 
 	// 9) 데디가 거절 → ServerFailed
 	DediStatus(T, DediState::Idle, 0);

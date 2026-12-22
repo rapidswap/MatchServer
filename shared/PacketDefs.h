@@ -83,11 +83,12 @@ enum class PacketId : uint16_t
 
 	// 200 ~ 299: 서버 -> 데디.
 	S2D_RegisterAck				= 200, // {"serverId":1}
-	S2D_Allocate				= 201, // {"matchId":1,"expireSec":30,"players":[{"characterId":1,"ticket":"...","name":"...","classId":1}]}
+	S2D_Allocate				= 201, // {"matchId":1,"roomId":1,"expireSec":30,"players":[{"characterId":1,"ticket":"...","name":"...","classId":1}]}
 	S2D_Kick					= 202, // {"characterId":1,"reason":1}
 	S2D_Cancel					= 203, // {"matchId":1}  시작 처리 중 취소 → 티켓 폐기, Idle로
-	S2D_ExpectPlayer			= 204, // {"ticket","characterId", "accountId", "classId", "name", "expireSec":30,
-	                                   //  "pos":{...}(선택, town: 저장 위치), "raidReturn":true(선택, town: 레이드 복귀 → RaidReturn PlayerStart)}
+	S2D_ExpectPlayer			= 204, // {"ticket","characterId", "accountId", "classId", "name", "expireSec":30, "roomId":0(0 = 방 없음),
+	                                   //  "pos":{...}(선택, town: 저장 위치), "raidReturn":true(선택, town: 레이드 복귀 → RaidReturn TargetPoint)}
+	S2D_RoomChanged				= 205, // {"characterId":1,"roomId":0}  town만: 마을에 있는 동안 방이 바뀜 (0 = 방 없음). 데디가 PartyId로 쓴다
 
 };
 
