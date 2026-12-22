@@ -61,6 +61,9 @@ private:
 	void HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 	void HandleDediPlayerJoined(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 	void HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	
+	void HandleDediPlayerPos(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
+	void SaveTownPositionFrom(const DediInfo& dedi, uint64_t characterId, const nlohmann::json& req);
 
 	// 방에서 빼는 공용 처리 (퇴장 패킷, 연결 끊김 둘 다 여기로). 본인에게 따로 응답하지 않는다 (시작 중이면 CancelStart의 StartCancelled는 본인도 받는다).
 	void LeaveRoom(PlayerSession& playerSession);

@@ -79,6 +79,7 @@ enum class PacketId : uint16_t
 	D2S_ExpectAck				= 104, // {"characterId":1,"ok":true}
 	D2S_PlayerJoined			= 105, // {"characterId":1}
 	D2S_PlayerLeft				= 106, // {"characterId":1, "pos":{"x":0,"y":0,"z":0,"yaw":0}}  pos는 선택(town만): 퇴장 위치 → DB 저장 (4-4)
+	D2S_PlayerPos				= 107, // {"characterId":1, "pos":{...}} town만. 위치 저장 전용: 킥으로 나갈 때 (4-4)
 
 	// 200 ~ 299: 서버 -> 데디.
 	S2D_RegisterAck				= 200, // {"serverId":1}

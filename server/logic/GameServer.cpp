@@ -1146,6 +1146,7 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	case PacketId::D2S_AllocateAck:
 	case PacketId::D2S_ExpectAck:
 	case PacketId::D2S_PlayerJoined:
+	case PacketId::D2S_PlayerPos:
 	case PacketId::D2S_PlayerLeft:
 	{
 		allowed = (playerSession.state == LoginState::Dedi);
@@ -1210,6 +1211,12 @@ void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, Play
 	case PacketId::D2S_PlayerLeft:
 	{
 		HandleDediPlayerLeft(session, playerSession, req);
+		break;
+	}
+
+	case PacketId::D2S_PlayerPos:
+	{
+		HandleDediPlayerPos(session, playerSession, req);
 		break;
 	}
 
@@ -1723,27 +1730,9 @@ void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, 
 
 	// 위치 저장은 세션 검사보다 먼저 한다  (4-4)
 	// 클라가 게임을 끄면 MatchServer TCP가 먼저 끊겨, PlayerLeft가 올 때 세션이 없을 수 있다.
-	bool posInvalid = false;
-	const std::optional<TownPosition> pos = GetTownPosition(req, posInvalid);
-
-	if (posInvalid)
-	{
-		// 위치만 버린다. 퇴장 처리는 그대로 (위치는 부가 정보라 데디를 끊을 이유가 아니다.)
-		spdlog::warn("[Town] serverId={} character {} bad pos, position dropped", dedi->serverId, characterId);
-	}
-	else if (pos)
-	{
-		store_.SaveTownPosition(characterId, *pos);
-	}
+	SaveTownPositionFrom(*dedi, characterId, req);
 
 	PlayerSession* player = FindTownPlayer(session->Id(), characterId);
-	
-	if (player && pos)
-	{
-		// 세션 캐시도 갱신: 같은 접속에서 다시 마을에 들어갈 때 DB를 다시 읽지 않아도 최신 위치를 쓴다.
-		player->character.townPos = *pos;
-	}
-	
 	if (!player || player->location != PlayerLocation::InTown)
 	{
 		spdlog::info("[Town] serverId={} player left character {} not in town, ignore", dedi->serverId, characterId);
@@ -1752,6 +1741,50 @@ void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, 
 
 	ClearTown(*player);
 	spdlog::info("[Town] session {} character {} left town", player->session->Id(), characterId);
+}
+
+void GameServer::HandleDediPlayerPos(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req)
+{
+	DediInfo* dedi = FindTownDedi(session, playerSession);
+	if (!dedi)
+	{
+		return;
+	}
+
+	uint64_t characterId = 0;
+	if (!GetUInt(req, "characterId", UINT64_MAX, characterId) || characterId == 0)
+	{
+		spdlog::warn("[Town] serverId={} bad player pos, ignore", dedi->serverId);
+		return;
+	}
+	SaveTownPositionFrom(*dedi, characterId, req); // ClearTown은 부르지 않는다.
+}
+
+void GameServer::SaveTownPositionFrom(const DediInfo& dedi, uint64_t characterId, const nlohmann::json& req)
+{
+	bool posInvalid = false;
+	const std::optional<TownPosition> pos = GetTownPosition(req, posInvalid);
+	if (posInvalid)
+	{
+		// 위치만 버린다 (위치는 부가 정보라 데디를 끊을 이유가 아니다).
+		spdlog::warn("[Town] serverId={} character {} bad pos, position dropped", dedi.serverId, characterId);
+	}
+	if (!pos)
+	{
+		return;
+	}
+
+	store_.SaveTownPosition(characterId, *pos);
+
+	// 세션 캐시도 갱신: 다시 마을에 들어갈 때 DB를 다시 읽지 않아도 최신 위치를 쓴다.
+	// 킥된 경우 마을 상태는 이미 비워졌다. 그래서 FindTownPlayer가 아니라 characterId로 캐시를 찾는다.
+	sessions_.ForEach([&](PlayerSession& playerSession)
+		{
+			if (playerSession.character.characterId == characterId)
+			{
+				playerSession.character.townPos = *pos;
+			}
+		});
 }
 
 void GameServer::LeaveRoom(PlayerSession& playerSession)

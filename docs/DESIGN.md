@@ -172,7 +172,8 @@ CREATE TABLE accounts (
 | 201 | `S2D_Allocate` | `{"matchId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
 | 103 | `D2S_AllocateAck` | `{"matchId","ok"}` | C2 |
 | 203 | `S2D_Cancel` | `{"matchId"}` | 시작 처리 중 취소 |
-| 106 | `D2S_PlayerLeft` | `{"characterId"}` | 마을은 처리, 레이드는 3차 (104는 마을용 `D2S_ExpectAck`) |
+| 106 | `D2S_PlayerLeft` | `{"characterId","pos"?}` | 마을은 처리, 레이드는 3차 (104는 마을용 `D2S_ExpectAck`). pos는 4-4 |
+| 107 | `D2S_PlayerPos` | `{"characterId","pos"}` | 마을만. 위치 저장 전용, 킥으로 나갈 때 (4-4) |
 | 102 | `D2S_Result` | 설계 `{"matchId","outcome","missing":[...]}` outcome: Cleared, Failed, Aborted. 현재 `PacketDefs.h` 주석은 `{"matchId","result"}` | 미처리 |
 | 202 | `S2D_Kick` | `{"characterId","reason"}` (`PacketDefs.h` 기준) | 마을만 처리 (4-2 단계 5), 레이드는 3차 |
 
@@ -301,7 +302,7 @@ sequenceDiagram
 - `TownPending`이어도 보낸다. 같은 TCP라 `ExpectPlayer`보다 늦게 도착하므로 데디는 받은 티켓을 지울 수 있다. 늦게 온 `ExpectAck`·`PlayerJoined`는 위치가 None이라 기존 규칙대로 무시된다
 - reason: `KickReason` `DuplicateLogin=1`, `Disconnected=2`
 - 데디(EK): 그 CharacterId의 아직 안 쓴 티켓·도착 데이터를 지우고, 접속 중이면 `KickPlayer`. 킥한 PC는 `PlayerLeft`를 보내지 않는다(`SilentLeaves`). 서버는 이미 위치를 비웠고, Left가 늦게 오면 같은 캐릭터로 다시 들어온 새 연결을 지울 수 있다
-  → 4-4 위치 저장을 만들 때는 이 경우 위치를 따로 보내는 방법을 정한다
+  → 이 경우 위치는 `D2S_PlayerPos`(107)로 따로 보낸다 (4-4)
 - 킥된 클라는 엔진 네트워크 오류로 기본 맵으로 간다. "연결이 끊겼습니다" 알림과 로그인 화면 이동은 클라 UI에서 처리한다(후속)
 - 레이드 데디 킥(4-1 3차)은 범위 밖. 레이드 데디는 `S2D_Kick`을 무시한다
 
@@ -368,9 +369,15 @@ sequenceDiagram
   → 데디에는 DB가 없고 데디가 꺼지면 메모리 값도 사라진다. 위치는 캐릭터에 딸린 영구 데이터다
   → 캐릭터의 고정 정보(이름·클래스·레벨)와 자주 바뀌는 상태(위치)를 나눈다. 맵이 늘면 `zone_id`만 추가하고 스키마는 그대로 둔다
   - (12-11 원안: `characters`에 `last_x/y/z/yaw` 컬럼 추가 → 2026-12-18 위 이유로 변경)
-- 저장 시점은 `D2S_PlayerLeft` 하나다. 본문에 선택 필드 `"pos":{"x","y","z","yaw"}`를 붙인다. 저장은 `INSERT ... ON DUPLICATE KEY UPDATE`(첫 저장이면 행이 없다)
+- 저장 시점은 마을 데디의 Logout이다. 보통은 `D2S_PlayerLeft`, 킥으로 나가면 `D2S_PlayerPos`(107)로 보낸다 (107은 2026-12-22 추가). 본문에 선택 필드 `"pos":{"x","y","z","yaw"}`를 붙인다. 저장은 `INSERT ... ON DUPLICATE KEY UPDATE`(첫 저장이면 행이 없다)
   → 로그아웃·레이드 이동·연결 끊김이 모두 데디 Logout을 지나므로 한 곳에서 처리된다
-- 중복 접속으로 킥된 옛 접속(`SilentLeaves`)은 `PlayerLeft`를 보내지 않으므로 위치도 저장하지 않는다. 새 접속이 떠날 때 저장된다
+- 데디는 `Tick`마다 마을 플레이어의 폰 위치를 기록해 두고, Logout 때 그 마지막 값을 보낸다 (2026-12-22)
+  → 엔진은 `GameMode::Logout`보다 먼저 폰을 지운다(`APlayerController::Destroyed` → `PawnLeavingGame`). Logout에서 폰 위치를 읽으면 항상 없다
+- 킥으로 나가는 접속(`SilentLeaves`: `S2D_Kick`, 데디의 중복 접속 킥)은 `PlayerLeft` 대신 `D2S_PlayerPos` `{"characterId","pos"}`를 보낸다. MatchServer는 위치만 저장하고 플레이어의 마을 상태는 건드리지 않는다 (2026-12-22)
+  → 게임을 끄거나 크래시하면 MatchServer TCP가 끊겨 `S2D_Kick`이 가고, 킥된 접속은 `PlayerLeft`를 보내지 않는다. 그대로면 가장 흔한 종료에서 위치가 저장되지 않는다
+  → `PlayerLeft`를 보내면 그 사이 같은 캐릭터로 다시 들어온 새 접속의 상태를 지울 수 있어 저장 전용 패킷으로 나눈다
+  - 배포 순서: MatchServer 먼저(또는 함께). 107을 모르는 MatchServer는 허용되지 않은 패킷으로 보고 데디 연결을 끊는다
+  - (12-11 원안: 킥된 접속은 위치를 저장하지 않음 → 2026-12-22 위 이유로 변경)
 - 데디 비정상 종료 때는 저장되지 않는다(마지막 저장 위치로 돌아감). 주기 저장은 필요해지면 추가한다
 - MatchServer는 `pos`를 검사한다. 네 값 모두 유한한 숫자이고 `|x|,|y|,|z| ≤ 1e6`일 때만 저장, 아니면 경고 로그 후 위치만 버린다(퇴장 처리는 그대로)
   → 등록된 데디만 보내는 값이지만 데디 버그로 NaN·쓰레기 값이 DB에 남으면 매 접속이 깨진다
@@ -378,14 +385,15 @@ sequenceDiagram
   → 지금 `HandleDediPlayerLeft`는 세션을 못 찾으면 무시한다. 위치 저장은 그 검사보다 앞에서 한다. 세션이 있으면 캐시(`CharacterInfo`)도 같이 갱신한다
 - 전달: 캐릭터 목록 조회(`ListCharacters`) 때 `LEFT JOIN character_positions ... zone_id = 1`로 위치를 같이 읽어 `CharacterInfo`에 캐시하고(없으면 NULL → 위치 없음), `S2D_ExpectPlayer`에 선택 필드 `"pos"`로 싣는다. 없으면 필드를 뺀다
   → 클라에는 보내지 않는다. 위치는 서버(데디)만 쓴다. 선택 필드라 옛 데디 빌드도 그대로 동작한다(4-3 worldId와 같은 이유)
-- 레이드 복귀: 레이드에서 마을로 갈 때(`SendToTown(..., PlayerLocation::InRaid)`: 레이드 종료, `C2S_LeaveRaid`)는 `pos`를 싣지 않고 `"raidReturn":true`를 싣는다. 데디는 태그가 `RaidReturn`인 PlayerStart에 스폰하고, 없으면 경고 로그 후 일반 PlayerStart (2026-12-18 개정)
+- 레이드 복귀: 레이드에서 마을로 갈 때(`SendToTown(..., PlayerLocation::InRaid)`: 레이드 종료, `C2S_LeaveRaid`)는 `pos`를 싣지 않고 `"raidReturn":true`를 싣는다. 데디는 액터 태그가 `RaidReturn`인 `TargetPoint`에 스폰하고, 없으면 경고 로그 후 일반 PlayerStart (2026-12-18 개정, 2026-12-22 PlayerStart → TargetPoint)
+  → 엔진 `ChoosePlayerStart`는 태그와 상관없이 모든 PlayerStart에서 무작위로 고른다. PlayerStart로 두면 첫 접속자도 레이드 입구에 스폰된다. 파티 4명이 겹치지 않게 4개를 둔다
   → 레이드는 방 UI로 마을 어디서든 시작할 수 있어 "떠난 자리"가 제각각이다. 돌아오는 곳을 입구 앞 한 곳으로 정한다
   → 레이드에서 돌아오는지는 MatchServer만 안다(데디는 모른다). 그래서 서버가 표시해서 보낸다
   - 레이드로 떠날 때의 마을 Logout도 위치를 저장하지만, 복귀 때는 쓰지 않는다. 복귀 후 마을에서 다시 떠날 때 새 위치로 덮어쓴다
   - 게임을 다시 켰는데 재입장에 실패해 마을로 가는 경우(`FailRaidRejoin`)는 일반 접속처럼 저장 위치를 쓴다(클라 입장에서는 게임을 켜고 마을에 들어온 것)
   - (12-11 원안: 레이드에 들어간 자리로 복귀 → 2026-12-18 위 이유로 변경)
-- 데디 스폰(EK): `RestartPlayer`를 오버라이드해 town 데디이고 저장 위치가 있으면 `RestartPlayerAtTransform`, `raidReturn`이면 `RaidReturn` 태그 PlayerStart, 아니면 기본 경로(PlayerStart)
-  - 저장 위치는 `FindTeleportSpot`으로 설 수 있는지 확인한다. 실패하면 경고 로그 후 PlayerStart로 (맵 수정으로 벽 안·허공이 된 경우)
+- 데디 스폰(EK): `RestartPlayer`를 오버라이드해 town 데디이고 저장 위치가 있으면 `RestartPlayerAtTransform`, `raidReturn`이면 `RaidReturn` 태그 TargetPoint, 아니면 기본 경로(PlayerStart)
+  - 저장 위치는 `FindTeleportSpot`(벽에 겹침)과 아래쪽 바닥 트레이스(허공)로 설 수 있는지 확인한다. 실패하면 경고 로그 후 PlayerStart로 (맵 수정으로 벽 안·허공이 된 경우)
   - raid 데디는 저장 위치를 쓰지 않는다(항상 PlayerStart)
   - 저장 위치는 접속당 한 번만 쓴다(꺼내면 지운다)
 - PlayerStart 대체 처리(EK `AEKGameModeBase`, 모든 맵 공통): 엔진 `ChoosePlayerStart`가 null이면(유일한 시작 지점이 차 있고 비켜 설 자리도 없음) 맵의 PlayerStart 중 무작위 하나를 쓰고 경고 로그. PlayerStart가 아예 없으면 null 그대로 두고 에러 로그. 기본 Pawn 스폰은 `AdjustIfPossibleButAlwaysSpawn`
@@ -399,7 +407,7 @@ sequenceDiagram
     participant M as MatchServer
     participant D as DB
     Note over T: 퇴장 (로그아웃·레이드 이동·끊김)
-    T->>M: D2S_PlayerLeft {characterId, pos?}
+    T->>M: D2S_PlayerLeft {characterId, pos?} (킥이면 D2S_PlayerPos)
     M->>D: INSERT character_positions ... ON DUPLICATE KEY UPDATE
     Note over C,D: 다음 접속
     C->>M: 캐릭터 목록·선택
@@ -411,7 +419,7 @@ sequenceDiagram
     T->>T: RestartPlayer: 저장 위치 검사 통과 → 그 자리 / 아니면 PlayerStart
     Note over C,D: 레이드 복귀
     M->>T: S2D_ExpectPlayer {..., raidReturn:true}
-    T->>T: RestartPlayer: RaidReturn 태그 PlayerStart
+    T->>T: RestartPlayer: RaidReturn 태그 TargetPoint
 ```
 
 #### 실패
@@ -421,7 +429,7 @@ sequenceDiagram
 | `pos` 값이 유한하지 않거나 범위 밖 | 경고 로그, 위치만 버림 |
 | DB 저장 실패 | 에러 로그, 이전 위치 유지 |
 | 저장 위치에 설 수 없음 | 데디 경고 로그, PlayerStart |
-| `raidReturn`인데 `RaidReturn` 태그 PlayerStart가 없음 | 데디 경고 로그, 일반 PlayerStart |
+| `raidReturn`인데 `RaidReturn` 태그 TargetPoint가 없음 | 데디 경고 로그, 일반 PlayerStart |
 | PlayerStart가 차 있고 비켜 설 자리 없음 | 무작위 PlayerStart에 겹쳐 스폰 (캐릭터 이동이 밀어냄) |
 | 맵에 PlayerStart 없음 | 데디 에러 로그 (맵 설정 실수) |
 
@@ -433,7 +441,9 @@ sequenceDiagram
 | 1 | EK PlayerStart 대체 처리 (`ChoosePlayerStart`, `SpawnDefaultPawnAtTransform`) | 완료 (EK `2024a5c2b`) |
 | 2 | DB 마이그레이션 `V004` (`character_positions`), `ListCharacters`·`CharacterInfo`에 위치, `SaveTownPosition` | 완료 (2026-12-18) |
 | 3 | `D2S_PlayerLeft` pos 검사·저장, `S2D_ExpectPlayer` pos·`raidReturn` 전달, dummy_client 확인 (`town` 8-1~8-4, `raidReturn`은 4단계 인게임에서 확인) | 완료 (2026-12-18) |
-| 4 | EK 데디: Logout 때 pos 전송, Arrivals에 보관, `RestartPlayer` 복원·검사, 마을 맵 `RaidReturn` PlayerStart | 예정 |
+| 4-1 | EK 데디: `ExpectPlayer`의 pos·`raidReturn`을 티켓에 보관, 첫 스폰까지 전달 | 완료 (2026-12-22, 컴파일 확인) |
+| 4-2 | `D2S_PlayerPos`(107) 추가(MatchServer·EK), EK 데디: Tick에서 위치 기록, Logout 때 전송 | 완료 (2026-12-22, dummy_client `town` 8-5·8-6 통과, EK는 컴파일 확인·인게임은 4-3에서) |
+| 4-3 | EK `AEKTownGameMode`: `RestartPlayer` 복원·검사, 마을 맵 `RaidReturn` TargetPoint 4개, 인게임 확인 | 예정 |
 
 ### 4-5. 레이드 재접속 설계 (2026-12-17 확정)
 게임을 다시 켠(크래시·강제 종료) 레이드 멤버를 마을 대신 진행 중인 레이드로 돌려보낸다.
@@ -513,7 +523,7 @@ sequenceDiagram
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
 
-- D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106 (102는 미구현)
+- D2S_Register=100, D2S_Status=101, D2S_Result=102, D2S_AllocateAck=103, D2S_ExpectAck=104, D2S_PlayerJoined=105, D2S_PlayerLeft=106, D2S_PlayerPos=107 (102는 미구현)
 - S2D_RegisterAck=200, S2D_Allocate=201, S2D_Kick=202, S2D_Cancel=203, S2D_ExpectPlayer=204 (202·204·104·105는 마을과 레이드 재입장(4-5) 둘 다. 레이드 데디의 105는 재입장 도착만)
 - 클라 <-> 서버 패킷 ID는 이 저장소에서 정의한다. 묶음별로 10단위를 쓴다
   - 1~2: Echo (테스트)

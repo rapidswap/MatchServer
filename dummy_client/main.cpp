@@ -1300,6 +1300,60 @@ void RunTown(const std::string& idPrefix, const std::string& pw)
 		spdlog::info("[town] 8 position: characterId={} expected in DB (100, 200, 300, 0)", cids[0]);
 	}
 
+	// 8-5) 게임을 끈 경우: 클라 끊김 → S2D_Kick → 데디가 Left 대신 PlayerPos(107) → 다시 로그인하면 그 위치. C로 한다
+	{
+		const std::array<double, 4> posKick{ -11.5, 22.25, 33.75, -90.0 };
+		const std::array<double, 4> posLive{ 7.5, 8.5, 9.5, 45.0 };
+
+		DediStatus(T, DediState::Idle, 1);
+		EnterTown(C);
+		Check(RecvExpectPlayer(T).has_value(), "8-5 dedi gets ExpectPlayer for C");
+		TownAck(T, cids[2], true);
+		Check(TownResultOf(C) == 0, "8-5 C TravelToTown");
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[2]} });
+		ExpectNothing(C, "8-5 C gets nothing on Joined");
+
+		C.socket.close();
+		auto kick = RecvWithin(T, 2000);
+		Check(kick && kick->first == static_cast<uint16_t>(S2D_Kick), "8-5 C disconnected -> dedi gets Kick");
+		SendOnly(T, D2S_PlayerPos, { {"characterId", cids[2]},
+			{"pos", { {"x", posKick[0]}, {"y", posKick[1]}, {"z", posKick[2]}, {"yaw", posKick[3]} }} });
+		Check(!ClosedWithin(T, 300), "8-5 PlayerPos -> town dedi not disconnected");
+
+		C.socket = asio::ip::tcp::socket(io);
+		asio::connect(C.socket, endpoints);
+		Check(SetupPlayer(C, idPrefix + names[2], pw), "8-5 C logs in again");
+		DediStatus(T, DediState::Idle, 1);
+		EnterTown(C);
+		{
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posKick), "8-5 PlayerPos after Kick -> saved, relogin gets that pos");
+			TownAck(T, cids[2], true);
+			Check(TownResultOf(C) == 0, "8-5 C TravelToTown again");
+		}
+
+		// 8-6) PlayerPos는 마을 상태를 비우지 않는다 (늦게 온 107이 새 접속을 지우면 안 된다). 세션 캐시는 갱신된다
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[2]} });
+		SendOnly(T, D2S_PlayerPos, { {"characterId", cids[2]},
+			{"pos", { {"x", posLive[0]}, {"y", posLive[1]}, {"z", posLive[2]}, {"yaw", posLive[3]} }} });
+		ExpectNothing(C, "8-6 C gets nothing on PlayerPos");
+		EnterTown(C);
+		Check(TownResultOf(C) == static_cast<int>(TownEnterFailReason::InvalidRequest), "8-6 PlayerPos does not clear town state");
+		SendOnly(T, D2S_PlayerPos, { {"characterId", cids[2]}, {"pos", "bad"} });
+		SendOnly(T, D2S_PlayerLeft, { {"characterId", cids[2]} });
+		ExpectNothing(C, "8-6 C gets nothing on Left");
+		DediStatus(T, DediState::Idle, 0);
+		EnterTown(C);
+		{
+			auto expect = RecvExpectPlayer(T);
+			Check(expect && ExpectPosIs(*expect, posLive), "8-6 PlayerPos updates cached pos, bad pos ignored");
+			TownAck(T, cids[2], true);
+			Check(TownResultOf(C) == 0, "8-6 C TravelToTown");
+		}
+		SendNoReply(C, C2S_TownEnterFailed, nlohmann::json::object()); // 11에서 C가 다시 요청할 수 있게 위치를 푼다
+		ExpectNothing(C, "8-6 no reply to TownEnterFailed");
+	}
+
 	// 9) 데디가 거절 → ServerFailed
 	DediStatus(T, DediState::Idle, 0);
 	EnterTown(B);
