@@ -653,6 +653,63 @@ sequenceDiagram
   → 전에는 방이 많아 본문이 16KB를 넘으면 `SendJson`이 버려서 응답이 아예 오지 않았다. 제목의 따옴표·제어 문자는 JSON에서 길어지므로 개수만으로는 막지 못한다
 - 검색은 서버가 한다 → 목록이 잘려도 검색으로는 오래된 방을 찾을 수 있다. 클라가 받은 목록에서 거르면 잘린 방은 찾지 못한다
 
+### 4-10. 자동 매칭 (2026-12-23)
+혼자 신청하면 서버가 4명을 모은다. 4명이 모두 수락하면 레이드를 시작한다.
+
+#### 결정
+- 파티 단위 신청은 없다. 마을 안에 있고 방이 없을 때만 신청할 수 있다. 매칭 중에는 방을 만들거나 입장 신청을 할 수 없고, 신청해 둔 입장 요청은 매칭을 시작할 때 지운다
+  → 지우지 않으면 방장이 수락하는 순간 방과 매칭에 동시에 들어간다
+- **맞춤 매칭**: 홀리나이트(`kRequiredClassId` 1) 정확히 1명 + 다른 클래스 3명. 오래 기다린 사람부터 고른다
+- **빠른 매칭**: 2분(`quickAfterSec`) 넘게 기다린 사람만 4명. 클래스 제한 없음. 2분은 사람마다 따로 잰다
+  → 2분이 지난 사람도 맞춤 파티에 들어갈 수 있다. 둘 다 되면 맞춤을 먼저 만든다
+- 수락 제한은 20초(`acceptSec`)이고 서버가 잰다. 답하지 않으면 거절과 같다
+- 거절하거나 답하지 않은 사람, 마을을 나가거나 끊긴 사람만 매칭에서 빠진다. 나머지는 처음 신청한 시각(`queuedAt`)을 유지한 채 원래 순서로 다시 기다린다
+- 수락 인원 수만 알려 준다. 누가 거절했는지는 알리지 않는다
+- 매칭을 만드는 곳은 `TickMatching`(1초마다) 하나다. 신청이나 무산을 처리하는 도중에는 만들지 않는다
+  → 최대 1초 늦는 대신, 순회 중인 목록이 바뀌거나 함수가 서로 부르는 일이 없다
+- 매칭 중인 사람은 항상 "마을 안 + 방 없음"이다. 그래서 정리는 `InTown`이 풀리는 세 곳(`HandleDediPlayerLeft`, `KickFromTown`, `ReleaseTownPlayers`)에서 `StopMatching`을 부르는 것으로 끝난다. 연결 끊김과 중복 로그인은 `KickFromTown`을 거친다
+- 고르는 규칙은 `MatchQueue`에만 있다. 네트워크와 방을 모르고 시각을 인자로 받는다 → 2분을 기다리지 않고 규칙을 테스트할 수 있다
+
+#### 상태
+```mermaid
+stateDiagram-v2
+    None: 매칭 안 함
+    Queued: 대기 중
+    ReadyCheck: 수락 창 (20초)
+    None --> Queued: 신청
+    Queued --> None: 취소, 마을 나감, 끊김
+    Queued --> ReadyCheck: 4명 모임
+    ReadyCheck --> None: 내가 거절, 무응답, 마을 나감, 끊김
+    ReadyCheck --> Queued: 다른 사람 때문에 무산 (기다린 시간 유지)
+    ReadyCheck --> Raid: 4명 모두 수락
+    Raid: 방 생성, 레이드 시작
+```
+
+#### 패킷
+| 패킷 | 본문 | 비고 |
+|---|---|---|
+| `C2S_StartMatching` 90 | 없음 | |
+| `S2C_MatchingFailed` 91 | `{"result"}` | 90·92·95가 거절됐을 때만. 1 `InvalidRequest`, 2 `CheckExpired`(이미 끝난 수락 창) |
+| `C2S_CancelMatching` 92 | 없음 | 대기 중일 때만. 수락 창에서는 95로 거절한다 |
+| `S2C_MatchingState` 93 | `{"state","mode","waitedSec","reason"}` | `state` 0 없음, 1 대기. `mode`(0 맞춤, 1 빠른)와 `waitedSec`은 대기일 때만. 빠른 매칭으로 바뀔 때도 한 번 온다 |
+| `S2C_MatchFound` 94 | `{"checkId","acceptSec","total"}` | 수락 창을 띄운다 (93을 대신한다) |
+| `C2S_AnswerMatch` 95 | `{"checkId","accept"}` | `checkId`가 지금 내 수락 창과 같아야 한다 → 이전 창에 늦게 누른 수락이 새 매칭에 적용되지 않는다 |
+| `S2C_MatchAccepted` 96 | `{"checkId","accepted","total"}` | 누가 수락할 때마다 4명에게 |
+
+`MatchingReason`: `Requested 0`(빠른 전환 포함), `Cancelled 1`, `AcceptTimeout 2`, `OtherDeclined 3`, `ServerFailed 4`, `Unavailable 5`, `Started 6`
+
+#### 설정
+`config/local.json`의 `"matching":{"quickAfterSec":120,"acceptSec":20}` (선택, 1~600초). 로컬에서 시간을 줄일 때 쓴다.
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1-1 | MatchServer: 대기열 `MatchQueue` | 구현 (2026-12-23) |
+| 1-2 | MatchServer: 신청·취소·수락·거절·제한 시간, dummy_client `match`, `matchquick` | 구현 (2026-12-23) |
+| 1-3 | MatchServer: 모두 수락하면 방 생성, 레이드 시작. 빈 레이드 서버가 없으면 다시 대기 | 예정. 지금은 `Started`만 보내고 매칭을 끝낸다 |
+| 2 | 언리얼: `EKNetSubsystem` 요청·수신, 콘솔 명령 | 예정 |
+| 3 | 언리얼 UI: 매칭 버튼, 맞춤·빠른 표시, 수락 창 | 예정 |
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
@@ -670,6 +727,7 @@ sequenceDiagram
   - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
   - 70~73: 방 입장 요청 답하기·취소 (4-7). 신청과 결과는 44·45를 쓴다
   - 80~82: 채팅 (4-8)
+  - 90~96: 자동 매칭 (4-10)
 
 ## 6. 구현 순서
 

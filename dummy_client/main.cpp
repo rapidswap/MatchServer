@@ -2186,6 +2186,373 @@ void RunChat(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[chat] done: {} failed", g_partyFail);
 }
 
+// ===== 자동 매칭 (DESIGN 4-10): 신청·취소 → 4명 모임 → 수락·거절·무응답·이탈 =====
+
+// 플레이어 여러 명 + 마을 데디. 기다리는 동안 데디 하트비트를 계속 보낸다 (6초 끊기면 서버가 데디를 끊는다)
+struct MatchBench
+{
+	asio::io_context io;
+	std::vector<std::unique_ptr<Player>> players;
+	std::vector<uint64_t> cids;
+	std::optional<Player> town;
+	std::chrono::steady_clock::time_point lastBeat;
+
+	Player& P(int i) { return *players[i]; }
+
+	void Beat()
+	{
+		const auto now = std::chrono::steady_clock::now();
+		if (town && now - lastBeat >= std::chrono::seconds(1))
+		{
+			lastBeat = now;
+			DediStatus(*town, DediState::Idle, static_cast<int>(players.size()));
+		}
+	}
+
+	// 다음 패킷 하나. ms 안에 안 오면 nullopt
+	std::optional<std::pair<uint16_t, nlohmann::json>> Next(int i, int ms)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+		while (std::chrono::steady_clock::now() < deadline)
+		{
+			Beat();
+			if (auto pkt = RecvWithin(P(i), 50))
+			{
+				return pkt;
+			}
+		}
+		return std::nullopt;
+	}
+
+	// 다음 패킷이 S2C_MatchingState이고 값이 맞는가. mode가 -1이면 mode·waitedSec이 없어야 한다. waitedSec을 돌려준다 (실패하면 -1)
+	int64_t State(int i, MatchingState state, int mode, MatchingReason reason, const std::string& step, int ms = 2500)
+	{
+		auto pkt = Next(i, ms);
+		const bool ok = pkt && pkt->first == static_cast<uint16_t>(PacketId::S2C_MatchingState)
+			&& pkt->second.value("state", -1) == static_cast<int>(state) && pkt->second.value("mode", -1) == mode
+			&& pkt->second.value("reason", -1) == static_cast<int>(reason) && pkt->second.contains("waitedSec") == (mode != -1);
+		Check(ok, P(i).name + " " + step);
+		return ok ? pkt->second.value("waitedSec", int64_t{ -1 }) : -1;
+	}
+
+	void Failed(int i, MatchingResult want, const std::string& step)
+	{
+		auto pkt = Next(i, 2000);
+		Check(pkt && pkt->first == static_cast<uint16_t>(PacketId::S2C_MatchingFailed) && ResultOf(pkt->second) == static_cast<int>(want), P(i).name + " " + step);
+	}
+
+	void Start(int i, const std::string& step)
+	{
+		SendNoReply(P(i), PacketId::C2S_StartMatching, nlohmann::json::object());
+		Check(State(i, MatchingState::Queued, 0, MatchingReason::Requested, step + " start -> Queued") == 0, P(i).name + " " + step + " waitedSec 0");
+	}
+
+	void Cancel(int i, const std::string& step)
+	{
+		SendNoReply(P(i), PacketId::C2S_CancelMatching, nlohmann::json::object());
+		State(i, MatchingState::None, -1, MatchingReason::Cancelled, step + " cancel -> None");
+	}
+
+	void Answer(int i, uint64_t checkId, bool accept)
+	{
+		SendNoReply(P(i), PacketId::C2S_AnswerMatch, { {"checkId", checkId}, {"accept", accept} });
+	}
+
+	// 이 사람들이 모두 같은 수락 창을 받는다. checkId를 돌려준다 (실패하면 0)
+	uint64_t Found(const std::vector<int>& who, const std::string& step, int* outAcceptSec = nullptr, int ms = 2500)
+	{
+		uint64_t checkId = 0;
+		bool ok = true;
+		for (int i : who)
+		{
+			auto pkt = Next(i, ms);
+			if (!pkt || pkt->first != static_cast<uint16_t>(PacketId::S2C_MatchFound) || pkt->second.value("total", 0) != 4)
+			{
+				ok = false;
+				continue;
+			}
+			const uint64_t id = pkt->second.value("checkId", uint64_t{ 0 });
+			ok = ok && id != 0 && (checkId == 0 || checkId == id);
+			checkId = id;
+			if (outAcceptSec)
+			{
+				*outAcceptSec = pkt->second.value("acceptSec", 0);
+			}
+		}
+		Check(ok, step + " -> same MatchFound for 4");
+		return ok ? checkId : 0;
+	}
+
+	// i가 수락하고 4명 모두 accepted 수를 받는다
+	void Accept(int i, const std::vector<int>& who, uint64_t checkId, int accepted, const std::string& step)
+	{
+		Answer(i, checkId, true);
+		bool ok = true;
+		for (int m : who)
+		{
+			auto pkt = Next(m, 2000);
+			ok = ok && pkt && pkt->first == static_cast<uint16_t>(PacketId::S2C_MatchAccepted) && pkt->second.value("checkId", uint64_t{ 0 }) == checkId
+				&& pkt->second.value("accepted", 0) == accepted && pkt->second.value("total", 0) == 4;
+		}
+		Check(ok, step + " " + P(i).name + " accepts -> " + std::to_string(accepted) + "/4 for all");
+	}
+
+	bool ToTown(int i)
+	{
+		EnterTown(P(i));
+		std::optional<nlohmann::json> expect;
+		while (auto pkt = RecvQuiet(*town, 2000)) // 방 테스트가 남긴 S2D_RoomChanged는 건너뛴다
+		{
+			if (pkt->first == static_cast<uint16_t>(PacketId::S2D_ExpectPlayer))
+			{
+				expect = std::move(pkt->second);
+				break;
+			}
+		}
+		if (!expect)
+		{
+			return false;
+		}
+		TownAck(*town, cids[i], true);
+		const bool traveled = TownResultOf(P(i)) == 0;
+		SendOnly(*town, PacketId::D2S_PlayerJoined, { {"characterId", cids[i]} });
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		return traveled;
+	}
+
+	// classes[i] 클래스(1~4)의 캐릭터를 고른다. 새 계정에는 클래스별 캐릭터가 하나씩 있다
+	bool Setup(const std::string& idPrefix, const std::string& pw, const std::vector<int>& classes)
+	{
+		auto key = LoadDediKeyForTest("config/local.json");
+		if (!key)
+		{
+			spdlog::error("[match] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+			return false;
+		}
+		asio::ip::tcp::resolver resolver(io);
+		const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+		for (size_t i = 0; i < classes.size(); ++i)
+		{
+			const std::string name(1, static_cast<char>('A' + i));
+			players.push_back(std::make_unique<Player>(Player{ name, asio::ip::tcp::socket(io) }));
+			Player& p = *players.back();
+			asio::connect(p.socket, endpoints);
+			bool ready = false;
+			for (int attempt = 0; attempt < 5 && !ready; ++attempt) // 캐릭터 이름이 겹치면 가입이 실패할 수 있다 (RunSearch와 같음)
+			{
+				ready = SetupPlayer(p, idPrefix + name, pw);
+			}
+			uint64_t cid = 0;
+			if (ready)
+			{
+				const nlohmann::json list = Request(p, PacketId::C2S_CharacterList, nlohmann::json::object(), PacketId::S2C_CharacterListResult);
+				if (IsOk(list))
+				{
+					for (const auto& c : list["characters"])
+					{
+						if (c.value("classId", 0) == classes[i])
+						{
+							cid = c.value("characterId", uint64_t{ 0 });
+						}
+					}
+				}
+			}
+			if (cid == 0 || !IsOk(Request(p, PacketId::C2S_SelectCharacter, { {"characterId", cid} }, PacketId::S2C_SelectCharacterResult)))
+			{
+				spdlog::error("[match] setup {} failed", name);
+				return false;
+			}
+			cids.push_back(cid);
+		}
+		town = RegisterTestDedi(io, "town", *key, "town");
+		return town.has_value();
+	}
+};
+
+void RunMatch(const std::string& idPrefix, const std::string& pw)
+{
+	using enum PacketId;
+	constexpr auto kNone = MatchingState::None;
+	constexpr auto kQueued = MatchingState::Queued;
+	enum { A, B, C, D, E, F, G };
+
+	MatchBench t;
+	if (!t.Setup(idPrefix, pw, { 2, 3, 4, 1, 2, 1, 3 })) // D, F가 홀리나이트
+	{
+		++g_partyFail;
+		return;
+	}
+	const nlohmann::json none = nlohmann::json::object();
+
+	// 1) 신청할 수 없는 상태
+	SendNoReply(t.P(A), C2S_StartMatching, none);
+	t.Failed(A, MatchingResult::InvalidRequest, "1 start outside town -> InvalidRequest");
+	bool inTown = true;
+	for (int i = A; i <= G; ++i)
+	{
+		inTown = t.ToTown(i) && inTown;
+	}
+	Check(inTown, "1 all in town");
+	const nlohmann::json made = Request(t.P(E), C2S_CreateRoom, { {"title", "match test"} }, S2C_CreateRoomResult);
+	const uint64_t roomId = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+	SendNoReply(t.P(E), C2S_StartMatching, none);
+	t.Failed(E, MatchingResult::InvalidRequest, "1 start in a room -> InvalidRequest");
+	SendNoReply(t.P(A), C2S_CancelMatching, none);
+	t.Failed(A, MatchingResult::InvalidRequest, "1 cancel without matching -> InvalidRequest");
+	t.Answer(A, 1, true);
+	t.Failed(A, MatchingResult::CheckExpired, "1 answer without check -> CheckExpired");
+
+	// 2) 신청하면 방 입장 신청이 지워지고, 대기 중에는 방을 만들거나 신청할 수 없다
+	ExpectResult(t.P(A), Request(t.P(A), C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), static_cast<int>(RoomResult::JoinPending), "2 join request -> JoinPending");
+	Check(LastJoinRequests(Drain(t.P(E))) == std::vector<uint64_t>{ t.cids[A] }, "2 E sees the request");
+	t.Start(A, "2");
+	Check(LastJoinRequests(Drain(t.P(E))) == std::vector<uint64_t>{}, "2 request is removed when matching starts");
+	SendNoReply(t.P(A), C2S_StartMatching, none);
+	t.Failed(A, MatchingResult::InvalidRequest, "2 start twice -> InvalidRequest");
+	ExpectResult(t.P(A), Request(t.P(A), C2S_CreateRoom, { {"title", "x"} }, S2C_CreateRoomResult), 1, "2 create room while queued -> InvalidRequest");
+	ExpectResult(t.P(A), Request(t.P(A), C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), 1, "2 join room while queued -> InvalidRequest");
+	t.Cancel(A, "2");
+	Check(IsOk(Request(t.P(E), C2S_LeaveRoom, none, S2C_LeaveRoomResult)), "2 E leaves room");
+
+	// 3) 홀나 2명 + 다른 클래스 2명은 안 모이고, 다른 클래스가 한 명 더 오면 홀나 한 명만 들어간다
+	for (int i : { D, F, A, B })
+	{
+		t.Start(i, "3");
+	}
+	Check(!t.Next(D, 1500) && !t.Next(A, 100), "3 two holy knights + 2 -> no match yet");
+	t.Start(C, "3");
+	int acceptSec = 0;
+	const uint64_t check1 = t.Found({ D, A, B, C }, "3 D A B C", &acceptSec);
+	Check(acceptSec > 0, "3 acceptSec is sent");
+	Check(!t.Next(F, 300), "3 second holy knight stays in queue");
+	t.Cancel(F, "3");
+
+	// 4) 수락 창: 잘못된 답, 연타, 거절
+	SendNoReply(t.P(A), C2S_CancelMatching, none);
+	t.Failed(A, MatchingResult::InvalidRequest, "4 cancel during check -> InvalidRequest");
+	ExpectResult(t.P(A), Request(t.P(A), C2S_CreateRoom, { {"title", "x"} }, S2C_CreateRoomResult), 1, "4 create room during check -> InvalidRequest");
+	t.Answer(A, check1 + 100, true);
+	t.Failed(A, MatchingResult::CheckExpired, "4 wrong checkId -> CheckExpired");
+	t.Answer(F, check1, true);
+	t.Failed(F, MatchingResult::CheckExpired, "4 answer to someone else's check -> CheckExpired");
+	SendNoReply(t.P(A), C2S_AnswerMatch, { {"checkId", check1} });
+	t.Failed(A, MatchingResult::InvalidRequest, "4 no accept field -> InvalidRequest");
+	t.Accept(A, { D, A, B, C }, check1, 1, "4");
+	t.Answer(A, check1, true);
+	Check(!t.Next(A, 300) && !t.Next(D, 50), "4 accept twice is not counted");
+	t.Answer(B, check1, false);
+	t.State(B, kNone, -1, MatchingReason::Cancelled, "4 declines -> None");
+	for (int i : { D, A, C })
+	{
+		t.State(i, kQueued, 0, MatchingReason::OtherDeclined, "4 other declined -> Queued again");
+	}
+	t.Answer(A, check1, true);
+	t.Failed(A, MatchingResult::CheckExpired, "4 late answer to old check -> CheckExpired");
+
+	// 5) 무응답: 답하지 않은 두 명만 취소되고, 수락한 사람은 기다린 시간을 유지한다
+	t.Start(E, "5");
+	const uint64_t check2 = t.Found({ D, A, C, E }, "5 D A C E");
+	Check(check2 != check1, "5 new checkId");
+	t.Accept(D, { D, A, C, E }, check2, 1, "5");
+	t.Accept(A, { D, A, C, E }, check2, 2, "5");
+	const auto checkedAt = std::chrono::steady_clock::now();
+	t.State(C, kNone, -1, MatchingReason::AcceptTimeout, "5 no answer -> None", acceptSec * 1000 + 3000);
+	const auto waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - checkedAt).count();
+	Check(waitedMs >= acceptSec * 1000 - 500 && waitedMs <= acceptSec * 1000 + 1500, "5 timeout after about acceptSec (" + std::to_string(waitedMs) + "ms)");
+	t.State(E, kNone, -1, MatchingReason::AcceptTimeout, "5 no answer -> None");
+	for (int i : { D, A })
+	{
+		Check(t.State(i, kQueued, 0, MatchingReason::OtherDeclined, "5 accepted -> Queued again") >= acceptSec, t.P(i).name + " 5 waitedSec is kept");
+	}
+
+	// 6) 수락 창에서 마을을 나감, 접속을 끊음
+	t.Start(B, "6");
+	t.Start(E, "6");
+	t.Found({ D, A, B, E }, "6 D A B E");
+	SendOnly(*t.town, D2S_PlayerLeft, { {"characterId", t.cids[E]} });
+	t.State(E, kNone, -1, MatchingReason::Unavailable, "6 left town -> None");
+	for (int i : { D, A, B })
+	{
+		t.State(i, kQueued, 0, MatchingReason::OtherDeclined, "6 other left -> Queued again");
+	}
+	t.Start(C, "6");
+	t.Found({ D, A, B, C }, "6 D A B C");
+	t.P(B).socket.close();
+	for (int i : { D, A, C })
+	{
+		t.State(i, kQueued, 0, MatchingReason::OtherDeclined, "6 other disconnected -> Queued again");
+	}
+
+	// 7) 모두 수락. 끝난 뒤 다시 신청할 수 있다 (방 생성·레이드 시작은 1-3에서 추가)
+	t.Start(G, "7");
+	const std::vector<int> team = { D, A, C, G };
+	const uint64_t check3 = t.Found(team, "7 D A C G");
+	for (int n = 0; n < 4; ++n)
+	{
+		t.Accept(team[n], team, check3, n + 1, "7");
+	}
+	for (int i : team)
+	{
+		t.State(i, kNone, -1, MatchingReason::Started, "7 all accepted -> Started");
+	}
+
+	// 8) 대기 중 마을 나감, 마을 데디가 끊김 (수락 창 4명 + 대기 1명)
+	for (int i : { D, F, A, C, G })
+	{
+		t.Start(i, "8");
+	}
+	t.Found({ D, A, C, G }, "8 D A C G");
+	t.town->socket.close();
+	t.town.reset();
+	for (int i : { D, A, C, G, F })
+	{
+		const Packets got = Drain(t.P(i), 500);
+		const bool ok = !got.empty() && got.back().first == static_cast<uint16_t>(S2C_MatchingState)
+			&& got.back().second.value("state", -1) == static_cast<int>(kNone) && got.back().second.value("reason", -1) == static_cast<int>(MatchingReason::Unavailable);
+		Check(ok, t.P(i).name + " 8 town dedi lost -> ends with None");
+	}
+	Check(!t.Next(D, 1500), "8 no match after town dedi is lost");
+
+	spdlog::info("[match] done: {} failed", g_partyFail);
+}
+
+// 홀나가 없을 때. 설정된 시간(기본 2분)을 실제로 기다린다
+void RunMatchQuick(const std::string& idPrefix, const std::string& pw)
+{
+	MatchBench t;
+	if (!t.Setup(idPrefix, pw, { 2, 3, 4, 2 }) || !t.ToTown(0) || !t.ToTown(1) || !t.ToTown(2) || !t.ToTown(3))
+	{
+		spdlog::error("[matchquick] setup failed");
+		++g_partyFail;
+		return;
+	}
+	for (int i : { 0, 1, 2 })
+	{
+		t.Start(i, "1");
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(3000)); // D는 3초 늦게. 앞의 3명이 먼저 빠른 매칭이 된다
+	t.Beat();
+	t.Start(3, "1");
+	const int64_t quickAfter = t.State(0, MatchingState::Queued, 1, MatchingReason::Requested, "2 becomes quick", 125000);
+	spdlog::info("[matchquick] quick after {}s", quickAfter);
+	t.State(1, MatchingState::Queued, 1, MatchingReason::Requested, "2 becomes quick");
+	t.State(2, MatchingState::Queued, 1, MatchingReason::Requested, "2 becomes quick");
+	Check(!t.Next(3, 1000), "2 D has not waited enough -> no match yet");
+
+	const std::vector<int> team = { 0, 1, 2, 3 };
+	const uint64_t check1 = t.Found(team, "3 no holy knight, all waited", nullptr, 5000);
+	t.Answer(1, check1, false);
+	t.State(1, MatchingState::None, -1, MatchingReason::Cancelled, "4 declines -> None");
+	for (int i : { 0, 2, 3 })
+	{
+		Check(t.State(i, MatchingState::Queued, 1, MatchingReason::OtherDeclined, "4 stays quick") >= quickAfter, t.P(i).name + " 4 waitedSec is kept");
+	}
+	Check(!t.Next(3, 1500), "4 quick change is not sent twice");
+	t.Start(1, "5");
+	Check(!t.Next(0, 1500), "5 new player has to wait 2 minutes again -> no match");
+	spdlog::info("[matchquick] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -2202,6 +2569,8 @@ int main(int argc, char* argv[])
 	//         join     <idPrefix> <password> (4-7: 계정 <prefix>A~G로 입장 신청·수락·거절·취소·자동 거절 검사)
 	//         search   <idPrefix> <password> (4-9: 계정 <prefix>x0~x51로 방 제목 검색, 목록 개수·크기 제한 검사)
 	//         chat     <idPrefix> <password> (4-8: 계정 <prefix>A~D로 전체·파티·귓속말·도배 제한 검사. MatchServer 폴더에서 실행)
+	//         match    <idPrefix> <password> (4-10: 계정 <prefix>A~G로 자동 매칭 신청·취소·수락·거절·무응답·이탈 검사. MatchServer 폴더에서 실행)
+	//         matchquick <idPrefix> <password> (4-10: 계정 <prefix>A~D로 빠른 매칭 전환 검사. 기본 설정이면 2분 넘게 걸림)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -2364,6 +2733,17 @@ int main(int argc, char* argv[])
 			RunChat(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "match" || mode == "matchquick")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> {} <idPrefix> <password>", mode);
+				return 1;
+			}
+			socket.close(); // 플레이어 + 마을 데디 연결을 따로 만든다
+			mode == "match" ? RunMatch(argv[3], argv[4]) : RunMatchQuick(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "dedi")
 		{
 			socket.close(); // dedi는 자기 연결을 따로 만든다
@@ -2372,7 +2752,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|search|chat|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|search|chat|match|matchquick|dedi)", mode);
 			return 1;
 		}
 

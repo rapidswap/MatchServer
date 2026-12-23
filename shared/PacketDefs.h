@@ -88,7 +88,7 @@ enum class PacketId : uint16_t
 	C2S_StartMatching			= 90, // 본문 없음. 마을 안, 방 없음일 때만
 	S2C_MatchingFailed			= 91, // {"result":1}  신청·취소·수락이 거절됐을 때만 (MatchingResult)
 	C2S_CancelMatching			= 92, // 본문 없음. 대기 중일 때만 (수락 창에서는 95로 거절)
-	S2C_MatchingState			= 93, // {"state":1,"mode":0,"waitedSec":12,"reason":0}  내 매칭 상태가 바뀔 때마다. mode·waitedSec은 Queued만
+	S2C_MatchingState			= 93, // {"state":1,"mode":0,"waitedSec":12,"reason":0}  내 매칭 상태가 바뀔 때. mode·waitedSec은 Queued만. 수락 창(ReadyCheck)은 94가 대신한다
 	S2C_MatchFound				= 94, // {"checkId":1,"acceptSec":20,"total":4}  수락 창을 띄운다
 	C2S_AnswerMatch				= 95, // {"checkId":1,"accept":true}
 	S2C_MatchAccepted			= 96, // {"checkId":1,"accepted":2,"total":4}  누가 수락할 때마다 4명에게

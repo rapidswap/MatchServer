@@ -93,6 +93,30 @@ GameConfig LoadGameConfig(const std::string& path)
 
 	spdlog::info("[GameConfig] minMembersToStart={}", gameConfig.minMembersToStart);
 
+	// matching (선택. 로컬 테스트에서 시간을 줄일 때).
+	if (auto matching = json.find("matching"); matching != json.end() && matching->is_object())
+	{
+		const auto readSec = [&](const char* key, uint32_t& out)
+			{
+				auto it = matching->find(key);
+				if (it == matching->end())
+				{
+					return;
+				}
+				if (it->is_number_unsigned() && it->get<uint64_t>() >= 1 && it->get<uint64_t>() <= 600)
+				{
+					out = static_cast<uint32_t>(it->get<uint64_t>());
+				}
+				else
+				{
+					spdlog::warn("[GameConfig] matching.{} must be 1~600, use {}", key, out);
+				}
+			};
+		readSec("quickAfterSec", gameConfig.matchQuickAfterSec);
+		readSec("acceptSec", gameConfig.matchAcceptSec);
+	}
+	spdlog::info("[GameConfig] matching quickAfterSec={} acceptSec={}", gameConfig.matchQuickAfterSec, gameConfig.matchAcceptSec);
+
 	// raidLauncher (선택. exePath가 있으면 레이드 시작 시 데디 자동 실행).
 	if (auto launcher = json.find("raidLauncher"); launcher != json.end() && launcher->is_object())
 	{

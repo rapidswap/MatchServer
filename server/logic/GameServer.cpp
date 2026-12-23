@@ -451,6 +451,26 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_StartMatching:
+		HandleStartMatching(session);
+		break;
+
+	case PacketId::C2S_CancelMatching:
+		HandleCancelMatching(session);
+		break;
+
+	case PacketId::C2S_AnswerMatch:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleAnswerMatch(session, req);
+		break;
+	}
+
 	case PacketId::C2S_LeaveRoom:
 	{
 		HandleLeaveRoom(session);
@@ -740,6 +760,8 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 			FailRaidRejoin(*playerSession);
 		}
 	}
+
+	TickMatching(now);
 }
 
 void GameServer::HandleLogin(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
@@ -1083,9 +1105,9 @@ void GameServer::HandleCreateRoom(const std::shared_ptr<ISession>& session, cons
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
 
-	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0)
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0 || IsMatching(*playerSession))
 	{
-		// 월드, 캐릭터를 아직 안 골랐거나 이미 방에 있음.
+		// 월드, 캐릭터를 아직 안 골랐거나 이미 방에 있음, 매칭 중.
 		SendJson(*session, PacketId::S2C_CreateRoomResult, { {"result",RoomResult::InvalidRequest} });
 		return;
 	}
@@ -1107,7 +1129,7 @@ void GameServer::HandleCreateRoom(const std::shared_ptr<ISession>& session, cons
 void GameServer::HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
-	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0)
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0 || IsMatching(*playerSession))
 	{
 		SendJson(*session, PacketId::S2C_JoinRoomResult, { {"result",RoomResult::InvalidRequest} });
 		return;
@@ -1476,6 +1498,237 @@ void GameServer::HandleChat(const std::shared_ptr<ISession>& session, const nloh
 
 	// 사적인 대화라 내용은 남기지 않는다.
 	spdlog::info("[Chat] session {} channel {} len {}", session->Id(), channelValue, text.size());
+}
+
+void GameServer::HandleStartMatching(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || !CanUseRoom(*playerSession) || playerSession->roomId != 0
+		|| playerSession->location != PlayerLocation::InTown || IsMatching(*playerSession))
+	{
+		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::InvalidRequest} });
+		return;
+	}
+
+	RemoveJoinRequests(session->Id()); // 매칭 중에 방장이 수락해서 방에 들어가는 일이 없게.
+
+	MatchEntry entry;
+	entry.sessionId = session->Id();
+	entry.classId = playerSession->character.classId;
+	entry.queuedAt = std::chrono::steady_clock::now();
+	matchQueue_.Add(entry);
+
+	spdlog::info("[Match] session {} character {} class {} queued ({} waiting)",
+		session->Id(), playerSession->character.characterId, entry.classId, matchQueue_.Size());
+	SendMatchingState(*playerSession, MatchingState::Queued, MatchingReason::Requested);
+	// 4명을 모으는 일은 다음 틱(1초 안)에 TickMatching이 한다.
+}
+
+void GameServer::HandleCancelMatching(const std::shared_ptr<ISession>& session)
+{
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || !matchQueue_.Find(session->Id()))
+	{
+		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::InvalidRequest} });
+		return;
+	}
+	StopMatching(*playerSession, MatchingReason::Cancelled);
+}
+
+void GameServer::HandleAnswerMatch(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	uint64_t checkId = 0;
+	bool accept = false;
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || !GetUInt(req, "checkId", UINT64_MAX, checkId) || !GetBool(req, "accept", accept))
+	{
+		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::InvalidRequest} });
+		return;
+	}
+
+	// 내 수락 창의 번호와 같아야 한다. 끝난 창이나 남의 창에 한 답은 여기서 걸린다.
+	auto it = matchChecks_.find(checkId);
+	if (it == matchChecks_.end() || playerSession->matchCheckId != checkId)
+	{
+		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::CheckExpired} });
+		return;
+	}
+
+	if (!accept)
+	{
+		StopMatching(*playerSession, MatchingReason::Cancelled);
+		return;
+	}
+
+	MatchCheck& check = it->second;
+	if (std::find(check.accepted.begin(), check.accepted.end(), session->Id()) != check.accepted.end())
+	{
+		return; // 버튼 연타. 한 사람이 두 번 세어지면 안 된다.
+	}
+	check.accepted.push_back(session->Id());
+
+	for (const MatchEntry& member : check.members)
+	{
+		if (PlayerSession* memberSession = sessions_.Find(member.sessionId))
+		{
+			SendJson(*memberSession->session, PacketId::S2C_MatchAccepted,
+				{ {"checkId", checkId}, {"accepted", check.accepted.size()}, {"total", check.members.size()} });
+		}
+	}
+
+	if (check.accepted.size() < check.members.size())
+	{
+		return;
+	}
+
+	const MatchCheck done = std::move(check);
+	matchChecks_.erase(it); // 여기서부터 check와 it은 무효.
+	StartMatchedRaid(done);
+}
+
+bool GameServer::IsMatching(const PlayerSession& playerSession) const
+{
+	return playerSession.matchCheckId != 0 || matchQueue_.Find(playerSession.session->Id()) != nullptr;
+}
+
+void GameServer::SendMatchingState(PlayerSession& playerSession, MatchingState state, MatchingReason reason)
+{
+	nlohmann::json json = { {"state", state}, {"reason", reason} };
+	if (const MatchEntry* entry = matchQueue_.Find(playerSession.session->Id()); entry && state == MatchingState::Queued)
+	{
+		const auto now = std::chrono::steady_clock::now();
+		json["mode"] = matchQueue_.IsQuick(*entry, now) ? MatchingMode::Quick : MatchingMode::Custom;
+		json["waitedSec"] = std::chrono::duration_cast<std::chrono::seconds>(now - entry->queuedAt).count();
+	}
+	SendJson(*playerSession.session, PacketId::S2C_MatchingState, json);
+}
+
+void GameServer::StopMatching(PlayerSession& playerSession, MatchingReason reason)
+{
+	const uint64_t sessionId = playerSession.session->Id();
+	if (playerSession.matchCheckId != 0)
+	{
+		FailMatchCheck(playerSession.matchCheckId, { sessionId }, reason);
+	}
+	else if (matchQueue_.Remove(sessionId))
+	{
+		spdlog::info("[Match] session {} left queue reason={}", sessionId, static_cast<int>(reason));
+		SendMatchingState(playerSession, MatchingState::None, reason);
+	}
+}
+
+void GameServer::BeginMatchCheck(std::vector<MatchEntry> members)
+{
+	const uint64_t checkId = nextMatchCheckId_++;
+	for (const MatchEntry& member : members)
+	{
+		if (PlayerSession* playerSession = sessions_.Find(member.sessionId))
+		{
+			playerSession->matchCheckId = checkId;
+			SendJson(*playerSession->session, PacketId::S2C_MatchFound,
+				{ {"checkId", checkId}, {"acceptSec", gameConfig_.matchAcceptSec}, {"total", members.size()} });
+		}
+	}
+	spdlog::info("[Match] check {} started ({} players)", checkId, members.size());
+
+	MatchCheck& check = matchChecks_[checkId];
+	check.checkId = checkId;
+	check.members = std::move(members);
+	check.startedAt = std::chrono::steady_clock::now();
+}
+
+void GameServer::FailMatchCheck(uint64_t checkId, const std::vector<uint64_t>& quitters, MatchingReason quitReason)
+{
+	auto it = matchChecks_.find(checkId);
+	if (it == matchChecks_.end())
+	{
+		return;
+	}
+	const std::vector<MatchEntry> members = std::move(it->second.members);
+	matchChecks_.erase(it);
+
+	spdlog::info("[Match] check {} failed ({} quit, reason={})", checkId, quitters.size(), static_cast<int>(quitReason));
+
+	const auto now = std::chrono::steady_clock::now();
+	for (MatchEntry entry : members) // 복사: quickNotified를 고쳐서 다시 넣는다.
+	{
+		PlayerSession* playerSession = sessions_.Find(entry.sessionId);
+		if (!playerSession)
+		{
+			continue;
+		}
+		playerSession->matchCheckId = 0;
+
+		if (std::find(quitters.begin(), quitters.end(), entry.sessionId) != quitters.end())
+		{
+			SendMatchingState(*playerSession, MatchingState::None, quitReason);
+			continue;
+		}
+		if (playerSession->disconnecting)
+		{
+			continue; // 곧 OnDisconnected. 다시 넣지 않는다.
+		}
+
+		// queuedAt이 그대로라 원래 순서로 돌아간다. 바로 아래에서 mode를 보내므로 빠른 전환을 또 알리지 않게 표시한다.
+		entry.quickNotified = matchQueue_.IsQuick(entry, now);
+		matchQueue_.Add(entry);
+		SendMatchingState(*playerSession, MatchingState::Queued, MatchingReason::OtherDeclined);
+	}
+}
+
+void GameServer::StartMatchedRaid(const MatchCheck& check)
+{
+	// 임시(1-3에서 구현): 방을 만들고 레이드를 시작한다. 지금은 매칭만 끝낸다.
+	spdlog::info("[Match] check {} all accepted", check.checkId);
+	for (const MatchEntry& member : check.members)
+	{
+		if (PlayerSession* playerSession = sessions_.Find(member.sessionId))
+		{
+			playerSession->matchCheckId = 0;
+			SendMatchingState(*playerSession, MatchingState::None, MatchingReason::Started);
+		}
+	}
+}
+
+void GameServer::TickMatching(std::chrono::steady_clock::time_point now)
+{
+	// 1. 수락 시간 초과. FailMatchCheck가 matchChecks_에서 지우므로 먼저 번호만 모은다.
+	std::vector<uint64_t> expired;
+	for (const auto& [checkId, check] : matchChecks_)
+	{
+		if (now - check.startedAt >= std::chrono::seconds(gameConfig_.matchAcceptSec))
+		{
+			expired.push_back(checkId);
+		}
+	}
+	for (uint64_t checkId : expired)
+	{
+		const MatchCheck& check = matchChecks_.at(checkId);
+		std::vector<uint64_t> noAnswer;
+		for (const MatchEntry& member : check.members)
+		{
+			if (std::find(check.accepted.begin(), check.accepted.end(), member.sessionId) == check.accepted.end())
+			{
+				noAnswer.push_back(member.sessionId);
+			}
+		}
+		FailMatchCheck(checkId, noAnswer, MatchingReason::AcceptTimeout);
+	}
+
+	// 2. 모을 수 있는 만큼 모은다.
+	while (auto match = matchQueue_.PopMatch(now))
+	{
+		BeginMatchCheck(std::move(*match));
+	}
+
+	// 3. 아직 남은 사람 중 방금 2분이 지난 사람에게 "빠른 매칭"으로 바뀌었다고 알린다.
+	for (uint64_t sessionId : matchQueue_.TakeNewlyQuick(now))
+	{
+		if (PlayerSession* playerSession = sessions_.Find(sessionId))
+		{
+			SendMatchingState(*playerSession, MatchingState::Queued, MatchingReason::Requested);
+		}
+	}
 }
 
 void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)
@@ -2089,6 +2342,7 @@ void GameServer::HandleDediPlayerLeft(const std::shared_ptr<ISession>& session, 
 		return;
 	}
 
+	StopMatching(*player, MatchingReason::Unavailable);
 	ClearTown(*player);
 	spdlog::info("[Town] session {} character {} left town", player->session->Id(), characterId);
 }
@@ -2853,6 +3107,7 @@ void GameServer::KickFromTown(PlayerSession& playerSession, KickReason reason)
 		SendJson(*townSession->session, PacketId::S2D_Kick, { {"characterId",characterId},{"reason",reason} });
 	}
 	spdlog::info("[Town] session {} character {} kicked from town reason={}", playerSession.session->Id(), characterId, static_cast<int>(reason));
+	StopMatching(playerSession, MatchingReason::Unavailable);
 	ClearTown(playerSession);
 }
 
@@ -2897,6 +3152,7 @@ void GameServer::ReleaseTownPlayers(uint64_t dediSessionId)
 			else
 			{
 				// InTown: 클라는 자기 게임 연결 끊김(NetworkFailure) 으로 안다. -> 4단계에서 캐릭터 선택 화면으로.
+				StopMatching(playerSession, MatchingReason::Unavailable);
 				ClearTown(playerSession);
 			}
 		});

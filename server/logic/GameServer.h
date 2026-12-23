@@ -2,6 +2,7 @@
 #include "net/INetworkHandler.h"
 #include "SessionManager.h"
 #include "RoomManager.h"
+#include "MatchQueue.h"
 #include "DediManager.h"
 #include "DediLauncher.h"
 #include "db/DbConfig.h"
@@ -21,6 +22,7 @@ public:
 		: store_(store)
 		, gameConfig_(std::move(gameConfig))
 		, launcher_(gameConfig_.raidLauncher, gameConfig_.dediKey)
+		, matchQueue_(std::chrono::seconds(gameConfig_.matchQuickAfterSec))
 	{}
 
 	void OnConnected(std::shared_ptr<ISession> session) override;
@@ -49,6 +51,10 @@ private:
 	void HandleStartRaid(const std::shared_ptr<ISession>& session);
 
 	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+
+	void HandleStartMatching(const std::shared_ptr<ISession>& session);
+	void HandleCancelMatching(const std::shared_ptr<ISession>& session);
+	void HandleAnswerMatch(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	// 데디 패킷 라우팅. 상태와 패킷이 맞지 않으면 끊는다.
 	void HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body);
@@ -131,6 +137,33 @@ private:
 	void KickFromTown(PlayerSession& playerSession, KickReason reason);
 
 private:
+	// 4명이 모여 수락을 기다리는 매칭 하나.
+	struct MatchCheck
+	{
+		uint64_t checkId = 0;
+		std::vector<MatchEntry> members;	// 오래 기다린 순서. [0]이 방장이 된다.
+		std::vector<uint64_t> accepted;		// 수락한 sessionId.
+		std::chrono::steady_clock::time_point startedAt;
+	};
+
+	// 대기 중이거나 수락 창이 떠 있는가.
+	bool IsMatching(const PlayerSession& playerSession) const;
+	// S2C_MatchingState. Queued면 대기열에서 mode, waitedSec을 읽으므로 먼저 대기열에 넣고 부른다.
+	void SendMatchingState(PlayerSession& playerSession, MatchingState state, MatchingReason reason);
+	// 매칭에서 뺀다. 수락 창이 떠 있었으면 거절과 같다. 매칭 중이 아니면 아무것도 안 한다.
+	void StopMatching(PlayerSession& playerSession, MatchingReason reason);
+	// 모인 4명에게 수락 창을 띄운다.
+	void BeginMatchCheck(std::vector<MatchEntry> members);
+	// 수락 확인 무산. quitters는 매칭 취소(quitReason), 나머지는 원래 순서로 다시 대기.
+	void FailMatchCheck(uint64_t checkId, const std::vector<uint64_t>& quitters, MatchingReason quitReason);
+	// 모두 수락함.
+	void StartMatchedRaid(const MatchCheck& check);
+	// 매 틱: 수락 시간 초과, 4명 모으기, 빠른 매칭 전환 알림.
+	void TickMatching(std::chrono::steady_clock::time_point now);
+
+	std::unordered_map<uint64_t, MatchCheck> matchChecks_; // checkId -> 수락 대기 중인 매칭.
+	uint64_t nextMatchCheckId_ = 1;
+
 	// 레이드 중(InGame)에 MatchServer 연결이 끊긴 레이드 데디. 같은 instanceId로 다시 등록하면 방·멤버 링크를 새 세션으로 옮긴다.
 	struct LostRaidDedi
 	{
@@ -160,4 +193,6 @@ private:
 	RoomManager rooms_;
 
 	uint64_t nextMatchId_ = 1;	// 레이드 시작마다 발급 (1차-b)
+
+	MatchQueue matchQueue_;		// gameConfig_보다 뒤에 선언해야 한다 (생성자에서 설정값을 읽음).
 };

@@ -39,6 +39,8 @@ struct GameConfig
 {
 	std::optional<std::string> dediKey;	// "dedi"."key". 없으면 데디 등록 전부 거절. 값은 로그에 찍지 않는다.
 	uint32_t minMembersToStart = 2;		// "raid"."minMembersToStart" (1~4). 개발 중엔 1
+	uint32_t matchQuickAfterSec = 120;	// "matching"."quickAfterSec". 이만큼 기다리면 빠른 매칭.
+	uint32_t matchAcceptSec = 20;		// "matching"."acceptSec". 수락 제한 시간.
 
 	RaidLauncherConfig raidLauncher;	// "raidLauncher". 비어 있으면 자동 실행 비활성.
 };
