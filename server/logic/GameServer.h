@@ -48,6 +48,8 @@ private:
 
 	void HandleStartRaid(const std::shared_ptr<ISession>& session);
 
+	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+
 	// 데디 패킷 라우팅. 상태와 패킷이 맞지 않으면 끊는다.
 	void HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body);
 	void HandleDediRegister(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -56,6 +57,7 @@ struct PlayerSession
 	std::string rejoinTicket;								// 재입장 Ack 전까지만 보관, TravelToRaid에 실어 보내고 지운다.
 	std::chrono::steady_clock::time_point rejoinSentAt;		// 재입장 ExpectPlayer 보낸 시각. Ack 뒤에는 TravelToRaid 보낸 시각.
 	bool rejoinAcked = false;								// 레이드 데디가 재입장 티켓을 받음 (TravelToRaid 보냄, 도착(D2S_PlayerJoined) 대기).
+	std::deque<std::chrono::steady_clock::time_point> chatTimes; // 최근에 채팅을 보낸 시각 (도배 제한).
 };
 
 class SessionManager

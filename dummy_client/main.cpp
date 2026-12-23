@@ -1840,6 +1840,238 @@ void RunWorlds(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[worlds] done: {} failed (other-world exclusion needs a 2nd world in kWorlds)", g_partyFail);
 }
 
+// ===== 채팅 (DESIGN 4-8): 전체(같은 마을·같은 레이드), 파티, 귓속말, 도배 제한 =====
+void RunChat(const std::string& idPrefix, const std::string& pw)
+{
+	auto key = LoadDediKeyForTest("config/local.json");
+	if (!key)
+	{
+		spdlog::error("[chat] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
+		++g_partyFail;
+		return;
+	}
+
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+	using enum PacketId;
+
+	std::vector<std::unique_ptr<Player>> players;
+	uint64_t cids[4] = {};
+	std::string charNames[4];
+	const char* names[] = { "A", "B", "C", "D" };
+	for (int i = 0; i < 4; ++i)
+	{
+		auto p = std::make_unique<Player>(Player{ names[i], asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		if (!SetupPlayer(*p, idPrefix + names[i], pw, &cids[i]))
+		{
+			spdlog::error("[chat] setup {} failed, stop", names[i]);
+			++g_partyFail;
+			return;
+		}
+		const nlohmann::json list = Request(*p, C2S_CharacterList, nlohmann::json::object(), S2C_CharacterListResult);
+		if (IsOk(list))
+		{
+			for (const auto& c : list["characters"])
+			{
+				if (c.value("characterId", uint64_t{ 0 }) == cids[i])
+				{
+					charNames[i] = c.value("name", std::string{});
+				}
+			}
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+	Player& B = *players[1];
+	Player& C = *players[2];
+	Player& D = *players[3];
+	Check(!charNames[0].empty() && !charNames[1].empty() && !charNames[2].empty() && !charNames[3].empty(), "0 character names loaded");
+
+	constexpr int kAll = static_cast<int>(ChatChannel::All);
+	constexpr int kParty = static_cast<int>(ChatChannel::Party);
+	constexpr int kWhisper = static_cast<int>(ChatChannel::Whisper);
+
+	auto say = [&](Player& p, int channel, const std::string& text) { SendNoReply(p, C2S_Chat, { {"channel", channel}, {"text", text} }); };
+	auto whisper = [&](Player& p, const std::string& target, const std::string& text)
+		{
+			SendNoReply(p, C2S_Chat, { {"channel", kWhisper}, {"text", text}, {"targetName", target} });
+		};
+	// p가 from(플레이어 번호)이 보낸 채팅을 받는다. 이름은 서버가 붙인 캐릭터 이름이어야 한다
+	auto hears = [&](Player& p, int channel, int from, const std::string& text, const std::string& step, const std::string& target = "")
+		{
+			auto pkt = RecvWithin(p, 2000);
+			const bool ok = pkt && pkt->first == static_cast<uint16_t>(S2C_Chat) && pkt->second.value("channel", -1) == channel
+				&& pkt->second.value("characterId", uint64_t{ 0 }) == cids[from] && pkt->second.value("name", std::string{}) == charNames[from]
+				&& pkt->second.value("text", std::string{}) == text && pkt->second.value("targetName", std::string{}) == target;
+			Check(ok, p.name + " " + step);
+		};
+	auto rejected = [&](Player& p, ChatResult want, const std::string& step) -> nlohmann::json
+		{
+			auto pkt = RecvWithin(p, 2000);
+			Check(pkt && pkt->first == static_cast<uint16_t>(S2C_ChatResult) && ResultOf(pkt->second) == static_cast<int>(want), p.name + " " + step);
+			return pkt ? pkt->second : nlohmann::json::object();
+		};
+
+	// 1) 보낼 수 없는 상태. 형식이 맞는 채팅은 거절돼도 도배 횟수에 들어간다 (A가 5번)
+	say(A, kAll, "hi");
+	rejected(A, ChatResult::InvalidRequest, "1 all chat outside town and raid -> InvalidRequest");
+	say(A, kParty, "hi");
+	rejected(A, ChatResult::NotInParty, "1 party chat without room -> NotInParty");
+	whisper(A, "no_such_player", "hi");
+	rejected(A, ChatResult::TargetNotFound, "1 whisper to unknown name -> TargetNotFound");
+	whisper(A, charNames[0], "hi");
+	rejected(A, ChatResult::InvalidRequest, "1 whisper to self -> InvalidRequest");
+	say(A, kWhisper, "hi");
+	rejected(A, ChatResult::InvalidRequest, "1 whisper without targetName -> InvalidRequest");
+
+	// 2) 도배 제한: 6번째부터 거절. 거절된 것은 세지 않으므로 처음 알려 준 시간만 기다리면 풀린다
+	whisper(A, charNames[1], "too fast");
+	const int64_t retryAfterMs = rejected(A, ChatResult::TooFast, "2 6th chat in 5s -> TooFast").value("retryAfterMs", int64_t{ 0 });
+	const auto retryAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(retryAfterMs + 50);
+	Check(retryAfterMs > 0 && retryAfterMs <= 5000, "2 retryAfterMs is 1~5000");
+	for (int i = 0; i < 3; ++i)
+	{
+		say(A, kParty, "still too fast");
+		rejected(A, ChatResult::TooFast, "2 other channel is limited too");
+	}
+	ExpectNothing(B, "2 limited whisper is not delivered");
+
+	// 3) 형식 오류 (도배 횟수에 들어가지 않는다)
+	const std::pair<const char*, nlohmann::json> badChats[] = {
+		{ "empty text", { {"channel", kWhisper}, {"text", ""}, {"targetName", charNames[2]} } },
+		{ "301 bytes", { {"channel", kWhisper}, {"text", std::string(301, 'x')}, {"targetName", charNames[2]} } },
+		{ "spaces only", { {"channel", kWhisper}, {"text", "   "}, {"targetName", charNames[2]} } },
+		{ "line break", { {"channel", kWhisper}, {"text", "hi\n[SYSTEM] fake"}, {"targetName", charNames[2]} } },
+		{ "text as number", { {"channel", kWhisper}, {"text", 1}, {"targetName", charNames[2]} } },
+		{ "unknown channel", { {"channel", 3}, {"text", "hi"} } },
+		{ "no channel", { {"text", "hi"} } },
+	};
+	for (const auto& [name, req] : badChats)
+	{
+		SendNoReply(B, C2S_Chat, req);
+		rejected(B, ChatResult::InvalidRequest, std::string("3 ") + name + " -> InvalidRequest");
+	}
+
+	// 4) 귓속말: 상대와 본인만 받는다. 클라가 보낸 name은 무시한다
+	const std::string longText(300, 'y');
+	SendNoReply(B, C2S_Chat, { {"channel", kWhisper}, {"text", longText}, {"targetName", charNames[2]}, {"name", "FakeName"}, {"characterId", 1} });
+	hears(C, kWhisper, 1, longText, "4 gets whisper (300 bytes, server-side name)", charNames[2]);
+	hears(B, kWhisper, 1, longText, "4 gets own whisper back", charNames[2]);
+	ExpectNothing(A, "4 others do not get the whisper");
+	ExpectNothing(D, "4 others do not get the whisper");
+
+	std::this_thread::sleep_until(retryAt);
+	whisper(A, charNames[1], "안녕");
+	hears(B, kWhisper, 0, "안녕", "4 gets whisper after retryAfterMs", charNames[1]);
+	hears(A, kWhisper, 0, "안녕", "4 limit is released after retryAfterMs", charNames[1]);
+	std::this_thread::sleep_for(std::chrono::milliseconds(5000)); // A의 횟수를 비운다
+
+	// 5) 마을 전체 채팅: A, B, C는 마을, D는 캐릭터 선택 화면
+	auto townOpt = RegisterTestDedi(io, "town", *key, "town");
+	Check(townOpt.has_value(), "5 town dedi registered");
+	if (!townOpt)
+	{
+		return;
+	}
+	Player& T = *townOpt;
+	DediStatus(T, DediState::Idle);
+	for (int i = 0; i < 3; ++i)
+	{
+		Player& p = *players[i];
+		EnterTown(p);
+		const bool expected = RecvExpectPlayer(T).has_value();
+		TownAck(T, cids[i], true);
+		Check(expected && TownResultOf(p) == 0, p.name + " 5 TravelToTown");
+		if (i == 2)
+		{
+			say(p, kAll, "loading");
+			rejected(p, ChatResult::InvalidRequest, "5 all chat while loading town -> InvalidRequest");
+		}
+		SendOnly(T, D2S_PlayerJoined, { {"characterId", cids[i]} });
+		ExpectNothing(p, "5 nothing on Joined");
+	}
+	say(A, kAll, "town");
+	hears(A, kAll, 0, "town", "5 gets own town chat");
+	hears(B, kAll, 0, "town", "5 gets town chat");
+	hears(C, kAll, 0, "town", "5 gets town chat");
+	ExpectNothing(D, "5 not in town -> no town chat");
+
+	// 6) 파티 채팅: C(마을) 방에 D(캐릭터 선택)가 들어간다. 있는 곳이 달라도 들린다
+	const nlohmann::json made = Request(C, C2S_CreateRoom, { {"title", "chat test"} }, S2C_CreateRoomResult);
+	const uint64_t roomId = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+	Check(roomId != 0 && IsOk(JoinApproved(D, C, roomId)), "6 C, D in a room");
+	Drain(C, 200);
+	say(C, kParty, "party");
+	hears(C, kParty, 2, "party", "6 gets own party chat");
+	hears(D, kParty, 2, "party", "6 gets party chat outside town");
+	ExpectNothing(A, "6 not in party -> no party chat");
+	ExpectNothing(B, "6 not in party -> no party chat");
+
+	// 7) 레이드: 전체 채팅이 마을과 레이드로 나뉘고, 귓속말은 서로 통한다
+	auto raidOpt = RegisterTestDedi(io, "raid", *key, "raid");
+	Check(raidOpt.has_value(), "7 raid dedi registered");
+	if (!raidOpt)
+	{
+		return;
+	}
+	Player& R = *raidOpt;
+	DediStatus(R, DediState::Idle);
+	DediStatus(T, DediState::Idle, 3);
+	SendNoReply(C, C2S_StartRaid, nlohmann::json::object());
+	auto alloc = RecvQuiet(R, 2000);
+	const bool allocOk = alloc && alloc->first == static_cast<uint16_t>(S2D_Allocate);
+	Check(allocOk, "7 raid dedi gets Allocate");
+	if (!allocOk)
+	{
+		return;
+	}
+	SendNoReply(R, D2S_AllocateAck, { {"matchId", alloc->second["matchId"]}, {"ok", true} });
+	auto traveled = [&](Player& p) // 티켓이 있어 본문을 찍지 않고 받는다
+		{
+			bool found = false;
+			while (auto pkt = RecvQuiet(p, 300))
+			{
+				found = found || pkt->first == static_cast<uint16_t>(S2C_TravelToRaid);
+			}
+			return found;
+		};
+	Check(traveled(C), "7 C TravelToRaid");
+	Check(traveled(D), "7 D TravelToRaid");
+	SendOnly(R, D2S_Status, { {"state", static_cast<int>(DediState::InGame)}, {"players", 2}, {"phase", 0} });
+	DediStatus(T, DediState::Idle, 2);
+	Drain(C, 200);
+	Drain(D, 200);
+
+	say(C, kAll, "raid");
+	hears(C, kAll, 2, "raid", "7 gets own raid chat");
+	hears(D, kAll, 2, "raid", "7 gets raid chat");
+	ExpectNothing(A, "7 town does not hear raid all chat");
+	ExpectNothing(B, "7 town does not hear raid all chat");
+	say(A, kAll, "town2");
+	hears(A, kAll, 0, "town2", "7 gets own town chat");
+	hears(B, kAll, 0, "town2", "7 gets town chat");
+	ExpectNothing(C, "7 raid does not hear town all chat");
+	ExpectNothing(D, "7 raid does not hear town all chat");
+	SendOnly(R, D2S_Status, { {"state", static_cast<int>(DediState::InGame)}, {"players", 2}, {"phase", 0} });
+	DediStatus(T, DediState::Idle, 2);
+	say(D, kParty, "raid party");
+	hears(C, kParty, 3, "raid party", "7 gets party chat in raid");
+	hears(D, kParty, 3, "raid party", "7 gets own party chat in raid");
+	whisper(D, charNames[0], "from raid");
+	hears(A, kWhisper, 3, "from raid", "7 (town) gets whisper from raid", charNames[0]);
+	hears(D, kWhisper, 3, "from raid", "7 (raid) gets own whisper back", charNames[0]);
+
+	// 8) 접속을 끊은 사람에게 귓속말
+	B.socket.close();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	whisper(A, charNames[1], "are you there");
+	rejected(A, ChatResult::TargetNotFound, "8 whisper to offline player -> TargetNotFound");
+
+	spdlog::info("[chat] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -1854,6 +2086,7 @@ int main(int argc, char* argv[])
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
 	//         join     <idPrefix> <password> (4-7: 계정 <prefix>A~G로 입장 신청·수락·거절·취소·자동 거절 검사)
+	//         chat     <idPrefix> <password> (4-8: 계정 <prefix>A~D로 전체·파티·귓속말·도배 제한 검사. MatchServer 폴더에서 실행)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -1994,6 +2227,17 @@ int main(int argc, char* argv[])
 			RunWorlds(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "chat")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> chat <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // chat은 플레이어 4 + 데디 연결을 따로 만든다
+			RunChat(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "dedi")
 		{
 			socket.close(); // dedi는 자기 연결을 따로 만든다
@@ -2002,7 +2246,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|raid|town|worlds|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|chat|dedi)", mode);
 			return 1;
 		}
 

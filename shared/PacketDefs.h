@@ -78,6 +78,12 @@ enum class PacketId : uint16_t
 	C2S_CancelJoinRequest		= 72, // {"roomId":1}
 	S2C_CancelJoinResult		= 73, // {"result":0,"roomId":1}
 
+
+	// 채팅. 보낸 사람의 이름은 서버가 세션에서 붙인다. (클라가 보낸 값을 믿지 않는다).
+	C2S_Chat					= 80, // {"channel":0,"text":"...","targetName":"..."}  text 1~300바이트. targetName은 귓속말만
+	S2C_Chat					= 81, // {"channel":0,"characterId":1,"name":"...","text":"...","targetName":"..."}  받는 사람 + 보낸 본인
+	S2C_ChatResult				= 82, // {"result":4,"channel":0,"retryAfterMs":1200}  실패했을 때만. retryAfterMs는 TooFast만
+
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId","ip","port","build","key","role":"raid|town","worldId":0(선택, town만 0이 아닐 수 있음)}
 	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
@@ -122,6 +128,21 @@ enum class RoomResult : uint8_t
 	JoinRejected			= 14, // 방장이 거절.
 	TooManyJoinRequests		= 15, // 동시 신청 3개 초과, 또는 방의 대기 목록이 가득 참.
 	JoinRequestNotFound		= 16, // 수락·거절·취소할 신청이 없음 (이미 취소했거나 끊김).
+};
+
+enum class ChatChannel : uint8_t
+{
+	All						= 0, // 지금 있는 곳: 같은 월드의 마을, 또는 같은 레이드.
+	Party					= 1, // 같은 방.
+	Whisper					= 2, // 이름으로 찾은 접속자 한 명.
+};
+
+enum class ChatResult : uint8_t
+{
+	InvalidRequest			= 1, // 빈 글, 300바이트 초과, 제어 문자, 나에게 귓속말, 보낼 수 없는 상태(로딩 중 전체 채팅 등).
+	NotInParty				= 2, 
+	TargetNotFound			= 3, // 없는 이름, 접속 안 함(구분하지 않음).
+	TooFast					= 4, // 도배 제한. retryAfterMs 뒤에 다시 보낼 수 있다.
 };
 
 // 데디 상태. 언리얼 데디 쪽과 번호를 맞춘다.(D2S_Status의 "state").

@@ -10,6 +10,11 @@
 
 namespace
 {
+	constexpr size_t kMaxChatTextLen = 300;					// 바이트. 한글 약 100자.
+	constexpr size_t kMaxChatNameLen = 128;					// 바이트. DB의 name VARCHAR(32) x UTF8 최대 4바이트.
+	constexpr size_t kChatBurst = 5;						// kChatWindow 안에 보낼 수 있는 개수.
+	constexpr std::chrono::milliseconds kChatWindow{ 5000 };
+
 	void SendJson(ISession& session, PacketId id, const nlohmann::json& j)
 	{
 		const std::string s = j.dump();
@@ -90,6 +95,21 @@ namespace
 
 		return  { {"roomId", room.roomId}, {"title", room.title}, {"state", room.state},
 			{"maxMembers", kMaxRoomMembers}, {"members", std::move(members)}, {"joinRequests", std::move(joinRequests)} };
+	}
+
+	// 전체 채팅이 서로 들리는 곳인가: 같은 월드의 마을, 또는 같은 레이드.
+	bool IsSameChatArea(const PlayerSession& a, const PlayerSession& b)
+	{
+		if (a.location != b.location)
+		{
+			return false;
+		}
+
+		if (a.location == PlayerLocation::InTown)
+		{
+			return a.worldId == b.worldId;
+		}
+		return a.location == PlayerLocation::InRaid && a.raidMatchId != 0 && a.raidMatchId == b.raidMatchId;
 	}
 
 	// 접속 중인(오프라인 자리가 아닌) 첫 멤버의 세션. 없으면 0.
@@ -393,6 +413,18 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		}
 
 		HandleCancelJoinRequest(session, req);
+		break;
+	}
+
+	case PacketId::C2S_Chat:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleChat(session, req);
 		break;
 	}
 
@@ -1272,6 +1304,121 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
 	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
 	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
+}
+
+void GameServer::HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	PlayerSession* sender = sessions_.Find(session->Id());
+	uint64_t channelValue = 0;
+	std::string text;
+
+	const auto reject = [&](ChatResult result)
+		{
+			SendJson(*session, PacketId::S2C_ChatResult, { {"result",result},{"channel",channelValue} });
+		};
+
+	// 1. 형식 검사.
+	if (!sender || !CanUseRoom(*sender)
+		|| !GetUInt(req, "channel", static_cast<uint64_t>(ChatChannel::Whisper), channelValue)
+		|| !GetString(req, "text", kMaxChatTextLen, text))
+	{
+		reject(ChatResult::InvalidRequest);
+		return;
+	}
+
+	// 공백뿐인 글, 줄바꿈 같은 제어 문자 (가짜 시스템 메시지를 만들 수 있다)는 거절.
+	const bool hasControl = std::any_of(text.begin(), text.end(), [](unsigned char c) {return c < 0x20 || c == 0x7F;});
+	if (hasControl || text.find_first_not_of(' ') == std::string::npos)
+	{
+		reject(ChatResult::InvalidRequest);
+		return;
+	}
+
+	// 2. 도배 제한. 창(5초)을 벗어난 기록을 지우고, 남은 개수로 판단한다. 채널을 합쳐서 센다.
+	const auto now = std::chrono::steady_clock::now();
+	while (!sender->chatTimes.empty() && now - sender->chatTimes.front() >= kChatWindow)
+	{
+		sender->chatTimes.pop_front();
+	}
+
+	if (sender->chatTimes.size() >= kChatBurst)
+	{
+		// 가장 오래된 기록이 창을 벗어나면 다시 보낼 수 있다. 거절된 채팅은 기록하지 않는다.
+		const auto wait = std::chrono::ceil<std::chrono::milliseconds>(kChatWindow - (now - sender->chatTimes.front()));
+		SendJson(*session, PacketId::S2C_ChatResult, { {"result",ChatResult::TooFast},{"channel",channelValue},{"retryAfterMs",wait.count()} });
+		return;
+	}
+	sender->chatTimes.push_back(now); // 대상을 못 찾아도 센다. (귓속말로 접속자 이름을 빠르게 훑지 못하게).
+
+	// 3. 채널별로 받을 사람을 찾아 보낸다.
+	nlohmann::json chat = { {"channel",channelValue},{"characterId",sender->character.characterId},{"name",sender->character.name},{"text",text} };
+
+	switch (static_cast<ChatChannel>(channelValue))
+	{
+	case ChatChannel::All:
+	{
+		if (!IsSameChatArea(*sender, *sender)) // 마을에도 레이드에도 없다 (캐릭터 선택 화면, 마을 로딩 중).
+		{
+			reject(ChatResult::InvalidRequest);
+			return;
+		}
+
+		sessions_.ForEach([&](PlayerSession& receiver)
+			{
+				if (!receiver.disconnecting && IsSameChatArea(*sender, receiver))
+				{
+					SendJson(*receiver.session, PacketId::S2C_Chat, chat);
+				}
+			});
+		break;
+	}
+
+	case ChatChannel::Party:
+	{
+		const Room* room = sender->roomId != 0 ? rooms_.Find(sender->roomId) : nullptr;
+		if (!room)
+		{
+			reject(ChatResult::NotInParty);
+			return;
+		}
+
+		BroadcastRoom(*room, PacketId::S2C_Chat, chat);	 // 본인 포함.
+		break;
+	}
+
+	case ChatChannel::Whisper:
+	{
+		std::string targetName;
+		if (!GetString(req, "targetName", kMaxChatNameLen, targetName) || targetName == sender->character.name)
+		{
+			reject(ChatResult::InvalidRequest);
+			return;
+		}
+
+		PlayerSession* target = nullptr;
+		sessions_.ForEach([&](PlayerSession& candidate)
+			{
+				if (!candidate.disconnecting && CanUseRoom(candidate) && candidate.character.name == targetName)
+				{
+					target = &candidate;
+				}
+			});
+
+		if (!target)
+		{
+			reject(ChatResult::TargetNotFound);
+			return;
+		}
+
+		chat["targetName"] = targetName;
+		SendJson(*target->session, PacketId::S2C_Chat, chat);
+		SendJson(*session, PacketId::S2C_Chat, chat);
+		break;
+	}
+	}
+
+	// 사적인 대화라 내용은 남기지 않는다.
+	spdlog::info("[Chat] session {} channel {} len {}", session->Id(), channelValue, text.size());
 }
 
 void GameServer::HandleDediPacket(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, PacketId packetId, const std::vector<uint8_t>& body)

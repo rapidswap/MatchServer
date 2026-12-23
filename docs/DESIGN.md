@@ -598,6 +598,51 @@ sequenceDiagram
 
 **배포 주의**: 13을 모르는 옛 클라는 방에 들어갈 수 없다. 2·3단계가 들어간 클라와 함께 배포한다.
 
+### 4-8. 채팅: 전체, 파티, 귓속말 (2026-12-22)
+채팅은 언리얼 데디를 거치지 않고 MatchServer가 전달한다. 마을과 레이드가 서로 다른 데디라서, 모든 접속자의 위치를 아는 곳은 MatchServer뿐이다.
+
+#### 채널
+| 채널 | 받는 사람 | 비교하는 값 | 보낼 수 없으면 |
+|---|---|---|---|
+| `All` 0 (마을) | 같은 월드의 마을에 있는 사람 | `InTown` + `worldId` | `InvalidRequest` (캐릭터 선택 화면, 마을 로딩 중) |
+| `All` 0 (레이드) | 같은 레이드에 있는 사람 | `InRaid` + `raidMatchId` | 위와 같음 |
+| `Party` 1 | 같은 방 멤버 (있는 곳은 상관없음) | `roomId` | `NotInParty` |
+| `Whisper` 2 | 이름으로 찾은 접속자 한 명 | `character.name` | `TargetNotFound` |
+
+#### 결정
+- 전체 채팅은 지금 있는 곳 안에서만 들린다. 마을과 레이드는 서로 들리지 않는다
+  → 원작처럼 공대·파티·전체·귓속말로 나누는 것을 생각했다. 지금은 레이드 하나에 한 파티라 레이드의 전체와 파티는 받는 사람이 같다
+- 귓속말은 캐릭터를 고른 접속자면 어디에 있든(다른 월드, 로딩 중 포함) 간다. 클라가 받아 두었다가 로딩이 끝나면 보여 준다
+  → 로딩이 끝난 사람에게만 보내면 접속 중인 사람도 "찾지 못했습니다"가 된다. 또 레이드는 이동을 시작할 때 `InRaid`가 되어 서버가 로딩 완료를 모른다
+- 없는 이름과 접속하지 않은 사람은 구분하지 않고 `TargetNotFound`로 답한다. DB를 조회하지 않는다 (캐릭터 이름은 DB에서 UNIQUE)
+- 보낸 사람의 이름과 characterId는 서버가 세션에서 붙인다. 클라가 보낸 값은 읽지 않는다
+- 보낸 본인도 같은 `S2C_Chat`을 받아 그때 화면에 띄운다 → 모두 같은 순서로 보이고, 거절된 글이 본인 화면에만 남지 않는다. 성공 응답은 따로 없다
+- 서버는 대화를 저장하지 않는다. 맵을 이동해도 남아야 하는 기록은 클라가 보관한다
+- 로그에는 채널과 길이만 남긴다. 내용과 귓속말 대상은 남기지 않는다
+
+#### 도배 제한
+- 5초(`kChatWindow`) 안에 5번(`kChatBurst`)까지. 넘으면 `TooFast`와 다시 보낼 수 있을 때까지의 시간 `retryAfterMs`를 준다. 연결은 끊지 않는다
+  → 글 하나가 받는 사람 수만큼 늘어나고, 세션의 송신 큐에는 개수 제한이 없다
+- 최근에 보낸 시각을 `PlayerSession::chatTimes`에 두고 5초가 지난 것을 지운다 (슬라이딩 윈도우). 고정 구간 카운터는 경계 앞뒤로 몰아 보내면 두 배까지 통과한다
+- 모든 채널을 합쳐서 센다. `TooFast`로 거절된 것과 형식 오류는 세지 않는다
+- 받을 사람이 없어 거절된 것(`NotInParty`, `TargetNotFound` 등)은 센다 → 귓속말로 접속자 이름을 빠르게 훑지 못하게
+
+#### 패킷
+| 패킷 | 본문 | 비고 |
+|---|---|---|
+| `C2S_Chat` 80 | `{"channel","text","targetName"}` | `text` 1~300바이트, 공백뿐이거나 제어 문자(줄바꿈 포함)가 있으면 거절. `targetName`은 귓속말만 |
+| `S2C_Chat` 81 | `{"channel","characterId","name","text","targetName"}` | 받는 사람과 보낸 본인. `targetName`은 귓속말만 |
+| `S2C_ChatResult` 82 | `{"result","channel","retryAfterMs"}` | 실패했을 때만. `retryAfterMs`는 `TooFast`만 |
+
+`ChatResult`: `InvalidRequest 1`, `NotInParty 2`, `TargetNotFound 3`, `TooFast 4`
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | MatchServer: 세 채널과 도배 제한, dummy_client `chat` | 구현 (2026-12-22) |
+| 2 | 언리얼: `EKNetSubsystem` 요청·수신, 최근 기록 보관(맵 이동 후에도 유지), 콘솔 명령 | 예정 |
+| 3 | 언리얼 UI: 채팅창, 채널 선택, 거절 안내 문구 | 예정 |
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
@@ -614,6 +659,7 @@ sequenceDiagram
   - 50~57: 레이드 시작 (6단계, 4-1)
   - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
   - 70~73: 방 입장 요청 답하기·취소 (4-7). 신청과 결과는 44·45를 쓴다
+  - 80~82: 채팅 (4-8)
 
 ## 6. 구현 순서
 
