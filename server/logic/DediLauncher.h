@@ -23,6 +23,9 @@ public:
 	bool Enabled() const { return config_.Enabled() && dediKey_.has_value(); }
 	uint32_t BootTimeoutSec() const { return config_.bootTimeoutSec; }
 
+	// 지금 레이드 데디를 하나 더 띄울 수 있는가 (실행 파일이 있고 빈 포트가 있음). 실제로 띄우지는 않는다.
+	bool CanLaunch() const;
+
 	// 빈 포트를 배정하고 레이드 데디 프로세스를 띄운다. 성공하면 배정된 포트, 실패하면 0.
 	uint16_t LaunchRaid();
 

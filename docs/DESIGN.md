@@ -668,6 +668,13 @@ sequenceDiagram
 - 매칭을 만드는 곳은 `TickMatching`(1초마다) 하나다. 신청이나 무산을 처리하는 도중에는 만들지 않는다
   → 최대 1초 늦는 대신, 순회 중인 목록이 바뀌거나 함수가 서로 부르는 일이 없다
 - 매칭 중인 사람은 항상 "마을 안 + 방 없음"이다. 그래서 정리는 `InTown`이 풀리는 세 곳(`HandleDediPlayerLeft`, `KickFromTown`, `ReleaseTownPlayers`)에서 `StopMatching`을 부르는 것으로 끝난다. 연결 끊김과 중복 로그인은 `KickFromTown`을 거친다
+- 모두 수락하면 서버가 방("자동 매칭")을 만들고 바로 레이드를 시작한다. 방장은 가장 오래 기다린 사람이다. 레이드 서버를 구하는 `TryStartRaid`는 방장 시작(`C2S_StartRaid`)과 같이 쓴다
+- 시작이 확정된 뒤에 클라와 마을 데디에 알린다. 클라는 `S2C_JoinRoomResult`(45)의 `Ok`로 방에 들어간다
+  → 먼저 알리면 실패했을 때 취소를 다시 보내야 한다. `S2C_RoomUpdate`(48)만 보내면 클라가 자기 방이 아니라고 무시한다
+- 레이드 서버가 없으면 4명을 모으지 않고 계속 기다리게 한다 (빈 데디도 없고 `DediLauncher::CanLaunch`도 false)
+  → 모으면 수락 → 실패 → 다시 수락 창이 반복된다
+- 수락하는 사이에 레이드 서버가 없어지면 방을 지우고 4명 모두 기다린 시간을 유지한 채 다시 대기한다 (`ServerFailed`)
+- 시작 처리에 들어간 뒤의 실패(부팅 실패, Ack 초과, 이탈)는 방장 시작과 같다: `S2C_StartCancelled`가 오고 4명은 방에 남는다. 대기열로 돌아가지 않는다
 - 고르는 규칙은 `MatchQueue`에만 있다. 네트워크와 방을 모르고 시각을 인자로 받는다 → 2분을 기다리지 않고 규칙을 테스트할 수 있다
 
 #### 상태
@@ -698,6 +705,27 @@ stateDiagram-v2
 
 `MatchingReason`: `Requested 0`(빠른 전환 포함), `Cancelled 1`, `AcceptTimeout 2`, `OtherDeclined 3`, `ServerFailed 4`, `Unavailable 5`, `Started 6`
 
+#### 모두 수락한 뒤
+```mermaid
+sequenceDiagram
+    participant C as 클라 4명
+    participant S as MatchServer
+    participant T as 마을 데디
+    participant R as 레이드 데디
+    C->>S: C2S_AnswerMatch (4번째 수락)
+    S->>S: 방 생성, TryStartRaid
+    alt 레이드 서버 있음
+        S->>R: S2D_Allocate (빈 데디가 없으면 실행한 뒤 등록되면)
+        S->>T: S2D_RoomChanged x4
+        S->>C: S2C_MatchingState {0, Started}, S2C_JoinRoomResult {0, room}
+        R->>S: D2S_AllocateAck
+        S->>C: S2C_TravelToRaid
+    else 없음
+        S->>S: 방 삭제
+        S->>C: S2C_MatchingState {1, ServerFailed}
+    end
+```
+
 #### 설정
 `config/local.json`의 `"matching":{"quickAfterSec":120,"acceptSec":20}` (선택, 1~600초). 로컬에서 시간을 줄일 때 쓴다.
 
@@ -706,7 +734,7 @@ stateDiagram-v2
 |---|---|---|
 | 1-1 | MatchServer: 대기열 `MatchQueue` | 구현 (2026-12-23) |
 | 1-2 | MatchServer: 신청·취소·수락·거절·제한 시간, dummy_client `match`, `matchquick` | 구현 (2026-12-23) |
-| 1-3 | MatchServer: 모두 수락하면 방 생성, 레이드 시작. 빈 레이드 서버가 없으면 다시 대기 | 예정. 지금은 `Started`만 보내고 매칭을 끝낸다 |
+| 1-3 | MatchServer: 모두 수락하면 방 생성, 레이드 시작. 빈 레이드 서버가 없으면 다시 대기 | 구현 (2026-12-23) |
 | 2 | 언리얼: `EKNetSubsystem` 요청·수신, 콘솔 명령 | 예정 |
 | 3 | 언리얼 UI: 매칭 버튼, 맞춤·빠른 표시, 수락 창 | 예정 |
 

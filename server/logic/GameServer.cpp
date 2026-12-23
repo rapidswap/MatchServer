@@ -1330,59 +1330,58 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 		return;
 	}
 
-	// 끊기는 중인 데디(OnDisconnected 전)는 고르지 않는다.
-	DediInfo* dedi = dedis_.FindIdle([this](const DediInfo& candidate)
+	const StartRaidResult result = TryStartRaid(*room);
+	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", result} });
+	if (result != StartRaidResult::Ok)
+	{
+		return;
+	}
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
+	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
+}
+
+DediInfo* GameServer::FindIdleRaidDedi()
+{
+	return dedis_.FindIdle([this](const DediInfo& candidate)
 		{
 			const PlayerSession* candidateSession = sessions_.Find(candidate.sessionId);
-			return !candidateSession || !candidateSession->disconnecting; // 세션이 없으면 아래에서 ServerError로 잡는다.
+			return !candidateSession || !candidateSession->disconnecting; // 세션이 없으면 TryStartRaid에서 ServerError로 잡는다.
 		});
+}
 
-	if (dedi)
+StartRaidResult GameServer::TryStartRaid(Room& room)
+{
+	if (DediInfo* dedi = FindIdleRaidDedi())
 	{
 		PlayerSession* dediSession = sessions_.Find(dedi->sessionId);
 		if (!dediSession)
 		{
 			spdlog::error("[Raid] dedi serverId={} session {} not found", dedi->serverId, dedi->sessionId);
-			SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::ServerError} });
-			return;
+			return StartRaidResult::ServerError;
 		}
 
-		AllocateRaidToDedi(*room, *dedi, *dediSession->session);
-		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
-		BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
-		RejectAllJoinRequests(*room, RoomResult::RoomInGame);
-		return;
+		AllocateRaidToDedi(room, *dedi, *dediSession->session);
+		return StartRaidResult::Ok;
 	}
-
 
 	// Idle 데디가 없으면 실행기로 레이드 데디를 동적 실행한다 (DESIGN 4-1 4차).
-	if (!launcher_.Enabled())
-	{
-		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::NoServerAvailable} });
-		return;
-	}
-
-	const uint16_t port = launcher_.LaunchRaid();
+	const uint16_t port = launcher_.LaunchRaid(); // 실행기가 꺼져 있어도 0.
 	if (port == 0)
 	{
-		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::NoServerAvailable} });
-		return;
+		return StartRaidResult::NoServerAvailable;
 	}
 
-	room->state = RoomState::Starting;
-	room->launchingPort = port;
-	room->startedAt = std::chrono::steady_clock::now();
-	room->matchId = 0;
-	room->dediSessionId = 0;
-	room->acked = false;
-	room->tickets.clear();
+	room.state = RoomState::Starting;
+	room.launchingPort = port;
+	room.startedAt = std::chrono::steady_clock::now();
+	room.matchId = 0;
+	room.dediSessionId = 0;
+	room.acked = false;
+	room.tickets.clear();
 
 	spdlog::info("[Raid] room {} launching raid dedi on port={} (members={})",
-		room->roomId, port, room->members.size());
-
-	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", StartRaidResult::Ok} });
-	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
-	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
+		room.roomId, port, room.members.size());
+	return StartRaidResult::Ok;
 }
 
 void GameServer::HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
@@ -1649,6 +1648,12 @@ void GameServer::FailMatchCheck(uint64_t checkId, const std::vector<uint64_t>& q
 
 	spdlog::info("[Match] check {} failed ({} quit, reason={})", checkId, quitters.size(), static_cast<int>(quitReason));
 
+	ReturnToQueue(members, quitters, quitReason, MatchingReason::OtherDeclined);
+}
+
+void GameServer::ReturnToQueue(const std::vector<MatchEntry>& members, const std::vector<uint64_t>& quitters,
+	MatchingReason quitReason, MatchingReason othersReason)
+{
 	const auto now = std::chrono::steady_clock::now();
 	for (MatchEntry entry : members) // 복사: quickNotified를 고쳐서 다시 넣는다.
 	{
@@ -1672,21 +1677,55 @@ void GameServer::FailMatchCheck(uint64_t checkId, const std::vector<uint64_t>& q
 		// queuedAt이 그대로라 원래 순서로 돌아간다. 바로 아래에서 mode를 보내므로 빠른 전환을 또 알리지 않게 표시한다.
 		entry.quickNotified = matchQueue_.IsQuick(entry, now);
 		matchQueue_.Add(entry);
-		SendMatchingState(*playerSession, MatchingState::Queued, MatchingReason::OtherDeclined);
+		SendMatchingState(*playerSession, MatchingState::Queued, othersReason);
 	}
 }
 
 void GameServer::StartMatchedRaid(const MatchCheck& check)
 {
-	// 임시(1-3에서 구현): 방을 만들고 레이드를 시작한다. 지금은 매칭만 끝낸다.
-	spdlog::info("[Match] check {} all accepted", check.checkId);
-	for (const MatchEntry& member : check.members)
+	// 수락한 뒤 끊기는 중인 사람이 있으면 시작하지 않는다.
+	std::vector<uint64_t> missing;
+	for (const MatchEntry& entry : check.members)
 	{
-		if (PlayerSession* playerSession = sessions_.Find(member.sessionId))
+		const PlayerSession* playerSession = sessions_.Find(entry.sessionId);
+		if (!playerSession || playerSession->disconnecting)
 		{
-			playerSession->matchCheckId = 0;
-			SendMatchingState(*playerSession, MatchingState::None, MatchingReason::Started);
+			missing.push_back(entry.sessionId);
 		}
+	}
+	if (!missing.empty())
+	{
+		ReturnToQueue(check.members, missing, MatchingReason::Unavailable, MatchingReason::OtherDeclined);
+		return;
+	}
+
+	// 오래 기다린 순서라 첫 사람이 방장. 시작이 확정될 때까지 클라와 마을 데디에는 알리지 않는다.
+	Room& room = rooms_.Create("자동 매칭", MakeMember(*sessions_.Find(check.members.front().sessionId)));
+	for (size_t i = 1; i < check.members.size(); ++i)
+	{
+		room.members.push_back(MakeMember(*sessions_.Find(check.members[i].sessionId)));
+	}
+
+	const StartRaidResult result = TryStartRaid(room);
+	if (result != StartRaidResult::Ok)
+	{
+		spdlog::warn("[Match] check {} raid start failed result={}, back to queue", check.checkId, static_cast<int>(result));
+		rooms_.Remove(room.roomId); // 여기서부터 room은 무효.
+		ReturnToQueue(check.members, {}, MatchingReason::Unavailable, MatchingReason::ServerFailed);
+		return;
+	}
+
+	spdlog::info("[Match] check {} all accepted -> room {}", check.checkId, room.roomId);
+	const nlohmann::json roomJson = RoomToJson(room);
+	for (const MatchEntry& entry : check.members)
+	{
+		PlayerSession* playerSession = sessions_.Find(entry.sessionId);
+		playerSession->matchCheckId = 0;
+		SetRoomId(*playerSession, room.roomId); // 마을 데디에도 알린다 (파티 구분).
+		SendMatchingState(*playerSession, MatchingState::None, MatchingReason::Started);
+		// 클라는 45의 Ok로 방에 들어간다. RoomUpdate(48)만 보내면 "내 방이 아니다"라며 무시한다.
+		SendJson(*playerSession->session, PacketId::S2C_JoinRoomResult,
+			{ {"result", RoomResult::Ok}, {"roomId", room.roomId}, {"room", roomJson} });
 	}
 }
 
@@ -1715,9 +1754,14 @@ void GameServer::TickMatching(std::chrono::steady_clock::time_point now)
 		FailMatchCheck(checkId, noAnswer, MatchingReason::AcceptTimeout);
 	}
 
-	// 2. 모을 수 있는 만큼 모은다.
-	while (auto match = matchQueue_.PopMatch(now))
+	// 2. 모을 수 있는 만큼 모은다. 레이드 서버가 없으면 모으지 않는다 (수락 → 실패 → 다시 수락 창이 반복되지 않게).
+	while (matchQueue_.Size() >= kMatchSize && (FindIdleRaidDedi() || launcher_.CanLaunch()))
 	{
+		auto match = matchQueue_.PopMatch(now);
+		if (!match)
+		{
+			break;
+		}
 		BeginMatchCheck(std::move(*match));
 	}
 

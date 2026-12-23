@@ -49,6 +49,11 @@ private:
 	void HandleCancelJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleStartRaid(const std::shared_ptr<ISession>& session);
+	// 쓸 수 있는 빈 레이드 데디. 없으면 nullptr. 끊기는 중인 데디는 고르지 않는다.
+	DediInfo* FindIdleRaidDedi();
+	// 레이드 서버를 구해 방을 Starting으로 바꾼다. 방장 시작과 매칭 시작에서 공용. Ok가 아니면 방은 그대로다.
+	// 클라에 알리는 것은 호출한 쪽이 한다.
+	StartRaidResult TryStartRaid(Room& room);
 
 	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
@@ -156,7 +161,10 @@ private:
 	void BeginMatchCheck(std::vector<MatchEntry> members);
 	// 수락 확인 무산. quitters는 매칭 취소(quitReason), 나머지는 원래 순서로 다시 대기.
 	void FailMatchCheck(uint64_t checkId, const std::vector<uint64_t>& quitters, MatchingReason quitReason);
-	// 모두 수락함.
+	// 매칭이 깨진 멤버 정리. quitters는 매칭 취소(quitReason), 나머지는 원래 순서로 다시 대기(othersReason).
+	void ReturnToQueue(const std::vector<MatchEntry>& members, const std::vector<uint64_t>& quitters,
+		MatchingReason quitReason, MatchingReason othersReason);
+	// 모두 수락함: 방을 만들고 레이드를 시작한다. 레이드 서버가 없으면 방을 지우고 다시 대기.
 	void StartMatchedRaid(const MatchCheck& check);
 	// 매 틱: 수락 시간 초과, 4명 모으기, 빠른 매칭 전환 알림.
 	void TickMatching(std::chrono::steady_clock::time_point now);

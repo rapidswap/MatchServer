@@ -2188,13 +2188,16 @@ void RunChat(const std::string& idPrefix, const std::string& pw)
 
 // ===== 자동 매칭 (DESIGN 4-10): 신청·취소 → 4명 모임 → 수락·거절·무응답·이탈 =====
 
-// 플레이어 여러 명 + 마을 데디. 기다리는 동안 데디 하트비트를 계속 보낸다 (6초 끊기면 서버가 데디를 끊는다)
+// 플레이어 여러 명 + 마을 데디 + 빈 레이드 데디(없으면 서버가 4명을 모으지 않는다). 기다리는 동안 데디 하트비트를 계속 보낸다 (6초 끊기면 서버가 데디를 끊는다)
 struct MatchBench
 {
 	asio::io_context io;
 	std::vector<std::unique_ptr<Player>> players;
 	std::vector<uint64_t> cids;
+	std::string key;
 	std::optional<Player> town;
+	std::optional<Player> raid;
+	DediState raidState = DediState::Idle;
 	std::chrono::steady_clock::time_point lastBeat;
 
 	Player& P(int i) { return *players[i]; }
@@ -2202,11 +2205,34 @@ struct MatchBench
 	void Beat()
 	{
 		const auto now = std::chrono::steady_clock::now();
-		if (town && now - lastBeat >= std::chrono::seconds(1))
+		if (now - lastBeat < std::chrono::seconds(1))
 		{
-			lastBeat = now;
+			return;
+		}
+		lastBeat = now;
+		if (town)
+		{
 			DediStatus(*town, DediState::Idle, static_cast<int>(players.size()));
 		}
+		if (raid)
+		{
+			DediStatus(*raid, raidState);
+		}
+	}
+
+	// 레이드 데디 상태를 바꿔 바로 알린다. 방에 묶이지 않은 데디가 InGame이면 "빈 서버 없음"이 된다
+	void SetRaid(DediState state)
+	{
+		raidState = state;
+		DediStatus(*raid, state);
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+
+	// 티켓이 있는 패킷: 본문을 찍지 않고 받는다. id가 아니면 discarded
+	nlohmann::json Quiet(Player& p, PacketId id)
+	{
+		auto pkt = RecvQuiet(p, 2000);
+		return pkt && pkt->first == static_cast<uint16_t>(id) ? pkt->second : nlohmann::json(nlohmann::json::value_t::discarded);
 	}
 
 	// 다음 패킷 하나. ms 안에 안 오면 nullopt
@@ -2323,12 +2349,13 @@ struct MatchBench
 	// classes[i] 클래스(1~4)의 캐릭터를 고른다. 새 계정에는 클래스별 캐릭터가 하나씩 있다
 	bool Setup(const std::string& idPrefix, const std::string& pw, const std::vector<int>& classes)
 	{
-		auto key = LoadDediKeyForTest("config/local.json");
-		if (!key)
+		auto loaded = LoadDediKeyForTest("config/local.json");
+		if (!loaded)
 		{
 			spdlog::error("[match] config/local.json에 dedi.key 없음 (MatchServer 폴더에서 실행)");
 			return false;
 		}
+		key = *loaded;
 		asio::ip::tcp::resolver resolver(io);
 		const auto endpoints = resolver.resolve("127.0.0.1", "7777");
 		for (size_t i = 0; i < classes.size(); ++i)
@@ -2364,8 +2391,10 @@ struct MatchBench
 			}
 			cids.push_back(cid);
 		}
-		town = RegisterTestDedi(io, "town", *key, "town");
-		return town.has_value();
+		town = RegisterTestDedi(io, "town", key, "town");
+		raid = RegisterTestDedi(io, "raid", key, "raid");
+		Beat();
+		return town && raid;
 	}
 };
 
@@ -2483,25 +2512,10 @@ void RunMatch(const std::string& idPrefix, const std::string& pw)
 		t.State(i, kQueued, 0, MatchingReason::OtherDeclined, "6 other disconnected -> Queued again");
 	}
 
-	// 7) 모두 수락. 끝난 뒤 다시 신청할 수 있다 (방 생성·레이드 시작은 1-3에서 추가)
+	// 7) 마을 데디가 끊김 (수락 창 4명 + 대기 1명)
+	t.Start(F, "7");
 	t.Start(G, "7");
-	const std::vector<int> team = { D, A, C, G };
-	const uint64_t check3 = t.Found(team, "7 D A C G");
-	for (int n = 0; n < 4; ++n)
-	{
-		t.Accept(team[n], team, check3, n + 1, "7");
-	}
-	for (int i : team)
-	{
-		t.State(i, kNone, -1, MatchingReason::Started, "7 all accepted -> Started");
-	}
-
-	// 8) 대기 중 마을 나감, 마을 데디가 끊김 (수락 창 4명 + 대기 1명)
-	for (int i : { D, F, A, C, G })
-	{
-		t.Start(i, "8");
-	}
-	t.Found({ D, A, C, G }, "8 D A C G");
+	t.Found({ D, A, C, G }, "7 D A C G");
 	t.town->socket.close();
 	t.town.reset();
 	for (int i : { D, A, C, G, F })
@@ -2509,9 +2523,109 @@ void RunMatch(const std::string& idPrefix, const std::string& pw)
 		const Packets got = Drain(t.P(i), 500);
 		const bool ok = !got.empty() && got.back().first == static_cast<uint16_t>(S2C_MatchingState)
 			&& got.back().second.value("state", -1) == static_cast<int>(kNone) && got.back().second.value("reason", -1) == static_cast<int>(MatchingReason::Unavailable);
-		Check(ok, t.P(i).name + " 8 town dedi lost -> ends with None");
+		Check(ok, t.P(i).name + " 7 town dedi lost -> ends with None");
 	}
-	Check(!t.Next(D, 1500), "8 no match after town dedi is lost");
+	Check(!t.Next(D, 1500), "7 no match after town dedi is lost");
+	t.town = RegisterTestDedi(t.io, "town", t.key, "town");
+	Check(t.town && t.ToTown(D) && t.ToTown(A) && t.ToTown(C) && t.ToTown(G), "7 back in town");
+
+	// 8) 빈 레이드 서버가 없으면 모으지 않고, 수락하는 사이 없어지면 시간을 유지한 채 다시 대기한다
+	const std::vector<int> team = { D, A, C, G };
+	t.SetRaid(DediState::InGame);
+	for (int i : team)
+	{
+		t.Start(i, "8");
+	}
+	uint64_t check3 = 0;
+	if (t.Next(D, 2500))
+	{
+		// 이 PC의 실행기가 진짜 레이드 데디를 띄울 수 있는 설정이다. 띄우지 않도록 수락하지 않고 건너뛴다
+		spdlog::warn("[match] SKIP 8 (raid launcher is usable on this PC)");
+		t.P(E).socket.close();
+		++g_partyFail;
+		return;
+	}
+	Check(true, "8 no raid server -> no MatchFound");
+	const nlohmann::json hostRoom = Request(t.P(E), C2S_CreateRoom, { {"title", "no server"} }, S2C_CreateRoomResult);
+	ExpectResult(t.P(E), Request(t.P(E), C2S_StartRaid, none, S2C_StartRaidResult), static_cast<int>(StartRaidResult::NoServerAvailable), "8 host start -> NoServerAvailable (minMembersToStart 1)");
+	t.SetRaid(DediState::Idle);
+	check3 = t.Found(team, "8 raid server is back, D A C G");
+	t.SetRaid(DediState::InGame);
+	for (int n = 0; n < 4; ++n)
+	{
+		t.Accept(team[n], team, check3, n + 1, "8");
+	}
+	for (int i : team)
+	{
+		Check(t.State(i, kQueued, 0, MatchingReason::ServerFailed, "8 no server after accept -> Queued again") >= 2, t.P(i).name + " 8 waitedSec is kept");
+	}
+	Check(!t.Next(D, 2500), "8 no repeated MatchFound without server");
+	const nlohmann::json rooms = Request(t.P(E), C2S_RoomList, { {"keyword", "자동 매칭"} }, S2C_RoomListResult);
+	Check(IsOk(rooms) && rooms["rooms"].empty(), "8 failed room is removed");
+
+	// 9) 모두 수락 → 방 생성, 레이드 시작
+	while (RecvQuiet(*t.town, 100)) {} // 앞에서 쌓인 패킷을 비운다
+	t.SetRaid(DediState::Idle);
+	const uint64_t check4 = t.Found(team, "9 D A C G");
+	for (int n = 0; n < 4; ++n)
+	{
+		t.Accept(team[n], team, check4, n + 1, "9");
+	}
+	uint64_t matchRoom = 0;
+	for (int i : team)
+	{
+		t.State(i, kNone, -1, MatchingReason::Started, "9 all accepted -> Started");
+		auto pkt = t.Next(i, 2000);
+		bool ok = pkt && pkt->first == static_cast<uint16_t>(S2C_JoinRoomResult) && IsOk(pkt->second) && MemberCount(pkt->second) == 4;
+		if (ok)
+		{
+			const nlohmann::json& room = pkt->second["room"];
+			const uint64_t id = pkt->second.value("roomId", uint64_t{ 0 });
+			ok = id != 0 && (matchRoom == 0 || matchRoom == id) && room.value("roomId", uint64_t{ 0 }) == id && room.value("state", -1) == static_cast<int>(RoomState::Starting);
+			matchRoom = id;
+			for (int n = 0; n < 4; ++n) // 오래 기다린 순서, 첫 사람만 방장
+			{
+				ok = ok && room["members"][n].value("characterId", uint64_t{ 0 }) == t.cids[team[n]] && room["members"][n].value("isHost", false) == (n == 0);
+			}
+		}
+		Check(ok, t.P(i).name + " 9 gets JoinRoomResult Ok with the room, D is host");
+	}
+	std::vector<uint64_t> changed;
+	while (auto pkt = RecvQuiet(*t.town, 200))
+	{
+		if (pkt->first == static_cast<uint16_t>(S2D_RoomChanged) && pkt->second.value("roomId", uint64_t{ 0 }) == matchRoom)
+		{
+			changed.push_back(pkt->second.value("characterId", uint64_t{ 0 }));
+		}
+	}
+	Check(changed == std::vector<uint64_t>{ t.cids[D], t.cids[A], t.cids[C], t.cids[G] }, "9 town dedi gets RoomChanged for 4");
+
+	const nlohmann::json alloc = t.Quiet(*t.raid, S2D_Allocate);
+	const bool allocOk = !alloc.is_discarded() && alloc["players"].size() == 4 && alloc.value("roomId", uint64_t{ 0 }) == matchRoom;
+	Check(allocOk, "9 raid dedi gets Allocate for 4");
+	if (!allocOk)
+	{
+		return;
+	}
+	SendNoReply(*t.raid, D2S_AllocateAck, { {"matchId", alloc["matchId"]}, {"ok", true} });
+	for (int i : team)
+	{
+		const nlohmann::json travel = t.Quiet(t.P(i), S2C_TravelToRaid);
+		bool mine = false;
+		for (const auto& p : alloc["players"])
+		{
+			mine = mine || (!travel.is_discarded() && p["characterId"] == t.cids[i] && p["ticket"] == travel["ticket"]);
+		}
+		Check(mine, t.P(i).name + " 9 TravelToRaid with own ticket");
+	}
+	t.SetRaid(DediState::InGame);
+	for (int i : team)
+	{
+		auto pkt = t.Next(i, 2000);
+		Check(pkt && pkt->first == static_cast<uint16_t>(S2C_RoomUpdate) && pkt->second["room"].value("state", -1) == static_cast<int>(RoomState::InGame), t.P(i).name + " 9 raid in game");
+	}
+	SendNoReply(t.P(A), C2S_StartMatching, none);
+	t.Failed(A, MatchingResult::InvalidRequest, "9 start in raid -> InvalidRequest");
 
 	spdlog::info("[match] done: {} failed", g_partyFail);
 }
@@ -2569,7 +2683,7 @@ int main(int argc, char* argv[])
 	//         join     <idPrefix> <password> (4-7: 계정 <prefix>A~G로 입장 신청·수락·거절·취소·자동 거절 검사)
 	//         search   <idPrefix> <password> (4-9: 계정 <prefix>x0~x51로 방 제목 검색, 목록 개수·크기 제한 검사)
 	//         chat     <idPrefix> <password> (4-8: 계정 <prefix>A~D로 전체·파티·귓속말·도배 제한 검사. MatchServer 폴더에서 실행)
-	//         match    <idPrefix> <password> (4-10: 계정 <prefix>A~G로 자동 매칭 신청·취소·수락·거절·무응답·이탈 검사. MatchServer 폴더에서 실행)
+	//         match    <idPrefix> <password> (4-10: 계정 <prefix>A~G로 자동 매칭 신청·취소·수락·거절·무응답·이탈·레이드 시작 검사. raid.minMembersToStart 1 필요. MatchServer 폴더에서 실행)
 	//         matchquick <idPrefix> <password> (4-10: 계정 <prefix>A~D로 빠른 매칭 전환 검사. 기본 설정이면 2분 넘게 걸림)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)

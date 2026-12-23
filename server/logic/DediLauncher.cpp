@@ -8,6 +8,9 @@
 #endif
 #include "windows.h"
 
+#include <filesystem>
+#include <system_error>
+
 namespace
 {
 	// UTF-8 std::string -> Windows API용 UTF-16 std::wstring 변환 (한글 경로 대응).
@@ -85,6 +88,16 @@ DediLauncher::~DediLauncher()
 		CloseHandle(static_cast<HANDLE>(jobHandle_));
 		jobHandle_ = nullptr;
 	}
+}
+
+bool DediLauncher::CanLaunch() const
+{
+	if (!Enabled() || AllocatePort() == 0)
+	{
+		return false;
+	}
+	std::error_code ec; // 예외 대신 false.
+	return std::filesystem::is_regular_file(Utf8ToWide(config_.exePath), ec);
 }
 
 uint16_t DediLauncher::LaunchRaid()
