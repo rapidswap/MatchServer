@@ -426,8 +426,8 @@ bool MySqlAccountStore::InsertCharacters(uint64_t accountId)
 
 		for (int attempt = 0;attempt < kMaxNameAttempts;++attempt)
 		{
-			const bool lastAttempt = (attempt == kMaxNameAttempts - 1);
-			const std::string name = MakeRandomName(lastAttempt);
+			// 숫자 없는 이름은 400가지뿐이라 계정이 늘면 거의 다 쓰인다. 한 번 겹치면 바로 숫자를 붙인다.
+			const std::string name = MakeRandomName(attempt > 0);
 
 			// NAME은 반복마다 새 string이라 주소가 바뀐다. -> 매번 다시 bind
 			MYSQL_BIND params[4] = {};
@@ -491,7 +491,7 @@ std::string MySqlAccountStore::MakeRandomName(bool withNumber)
 
 	if (withNumber)
 	{
-		std::uniform_int_distribution<int> pickNum(10, 99); // 항상 두자리.
+		std::uniform_int_distribution<int> pickNum(1000, 9999); // 항상 네 자리 (400 x 9000 = 360만 가지).
 		name += std::to_string(pickNum(rng_));
 	}
 
