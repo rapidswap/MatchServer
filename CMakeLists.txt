@@ -25,6 +25,7 @@ add_executable(server
 	server/db/PasswordHasher.cpp
 	server/db/MySqlAccountStore.cpp
 	server/logic/RoomManager.cpp
+	server/logic/MatchQueue.cpp
 	server/logic/DediManager.cpp
 	server/logic/DediManager.cpp
 	server/logic/DediLauncher.cpp

@@ -84,6 +84,15 @@ enum class PacketId : uint16_t
 	S2C_Chat					= 81, // {"channel":0,"characterId":1,"name":"...","text":"...","targetName":"..."}  받는 사람 + 보낸 본인
 	S2C_ChatResult				= 82, // {"result":4,"channel":0,"retryAfterMs":1200}  실패했을 때만. retryAfterMs는 TooFast만
 
+	// 자동 매칭 (혼자만). 대기열·수락 확인은 서버가 관리한다.
+	C2S_StartMatching			= 90, // 본문 없음. 마을 안, 방 없음일 때만
+	S2C_MatchingFailed			= 91, // {"result":1}  신청·취소·수락이 거절됐을 때만 (MatchingResult)
+	C2S_CancelMatching			= 92, // 본문 없음. 대기 중일 때만 (수락 창에서는 95로 거절)
+	S2C_MatchingState			= 93, // {"state":1,"mode":0,"waitedSec":12,"reason":0}  내 매칭 상태가 바뀔 때마다. mode·waitedSec은 Queued만
+	S2C_MatchFound				= 94, // {"checkId":1,"acceptSec":20,"total":4}  수락 창을 띄운다
+	C2S_AnswerMatch				= 95, // {"checkId":1,"accept":true}
+	S2C_MatchAccepted			= 96, // {"checkId":1,"accepted":2,"total":4}  누가 수락할 때마다 4명에게
+
 	// 100 ~ 199: 데디 -> 서버.
 	D2S_Register				= 100, // {"instanceId","ip","port","build","key","role":"raid|town","worldId":0(선택, town만 0이 아닐 수 있음)}
 	                                   // 연결의 첫 패킷이어야 한다. key가 틀리면 응답 없이 끊는다.
@@ -143,6 +152,37 @@ enum class ChatResult : uint8_t
 	NotInParty				= 2, 
 	TargetNotFound			= 3, // 없는 이름, 접속 안 함(구분하지 않음).
 	TooFast					= 4, // 도배 제한. retryAfterMs 뒤에 다시 보낼 수 있다.
+};
+
+enum class MatchingState : uint8_t
+{
+	None					= 0, // 매칭 안함.
+	Queued					= 1, // 대기 중.
+	ReadyCheck				= 2, // 4명이 모여 수락을 기다림.
+};
+
+enum class MatchingMode : uint8_t
+{
+	Custom					= 0, // 맞춤 매칭: 홀리나이트 정확히 1명.
+	Quick					= 1, // 빠른 매칭: 2분이 지나서 클래스 제한 없이.
+};
+
+enum class MatchingResult : uint8_t
+{
+	InvalidRequest			= 1, // 마을 밖, 방에 있음, 이미 매칭 중, 취소할 매칭이 없음.
+	CheckExpired			= 2, // 이미 끝난 수락 확인에 답함.
+};
+
+// S2C_MatchingState가 온 이유.
+enum class MatchingReason : uint8_t
+{
+	Requested				= 0, // 내가 신청함. 또는 맞춤 -> 빠른으로 바뀜.
+	Cancelled				= 1, // 내가 취소하거나 거절함.
+	AcceptTimeout			= 2, // 20초 안에 답하지 않음.
+	OtherDeclined			= 3, // 다른 사람 때문에 무산 -> 다시 대기.
+	ServerFailed			= 4, // 레이드 서버를 못 구함 -> 다시 대기.
+	Unavailable				= 5, // 마을을 나감 등으로 매칭이 풀림.
+	Started					= 6, // 모두 수락 -> 레이드 시작.
 };
 
 // 데디 상태. 언리얼 데디 쪽과 번호를 맞춘다.(D2S_Status의 "state").
