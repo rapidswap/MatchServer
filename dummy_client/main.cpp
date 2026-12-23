@@ -1840,6 +1840,120 @@ void RunWorlds(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[worlds] done: {} failed (other-world exclusion needs a 2nd world in kWorlds)", g_partyFail);
 }
 
+// ===== 방 제목 검색 (DESIGN 4-9): 검색어, 정렬, 개수·크기 제한 =====
+void RunSearch(const std::string& idPrefix, const std::string& pw)
+{
+	asio::io_context io;
+	asio::ip::tcp::resolver resolver(io);
+	const auto endpoints = resolver.resolve("127.0.0.1", "7777");
+	using enum PacketId;
+	using Ids = std::vector<uint64_t>;
+
+	constexpr int kPlayers = 52; // 목록 제한 50개보다 많게
+	std::vector<std::unique_ptr<Player>> players;
+	for (int i = 0; i < kPlayers; ++i)
+	{
+		auto p = std::make_unique<Player>(Player{ "P" + std::to_string(i), asio::ip::tcp::socket(io) });
+		asio::connect(p->socket, endpoints);
+		// 계정이 많아 캐릭터 이름이 겹치면 가입이 ServerError로 실패할 수 있다. 이 테스트의 대상이 아니라서 다시 시도한다
+		bool ready = false;
+		for (int attempt = 0; attempt < 5 && !ready; ++attempt)
+		{
+			ready = SetupPlayer(*p, idPrefix + "x" + std::to_string(i), pw);
+		}
+		if (!ready)
+		{
+			spdlog::error("[search] setup {} failed, stop", i);
+			++g_partyFail;
+			return;
+		}
+		players.push_back(std::move(p));
+	}
+	Player& A = *players[0];
+
+	auto create = [&](Player& p, const std::string& title) -> uint64_t
+		{
+			const nlohmann::json res = Request(p, C2S_CreateRoom, { {"title", title} }, S2C_CreateRoomResult);
+			return IsOk(res) ? res["room"].value("roomId", uint64_t{ 0 }) : 0;
+		};
+	auto leave = [&](Player& p) { return IsOk(Request(p, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)); };
+	auto list = [&](const nlohmann::json& req) { return Request(A, C2S_RoomList, req, S2C_RoomListResult); };
+	auto idsOf = [](const nlohmann::json& res)
+		{
+			Ids ids;
+			if (IsOk(res) && res.contains("rooms"))
+			{
+				for (const auto& room : res["rooms"])
+				{
+					ids.push_back(room.value("roomId", uint64_t{ 0 }));
+				}
+			}
+			return ids;
+		};
+	auto finds = [&](const std::string& keyword, const Ids& want, const std::string& step)
+		{
+			const nlohmann::json res = list({ {"keyword", keyword} });
+			Check(IsOk(res) && idsOf(res) == want, step);
+		};
+
+	// 1) 검색어. 결과는 최근에 만든 방부터
+	const uint64_t kor = create(*players[1], idPrefix + " 카멘 하드");
+	const uint64_t eng = create(*players[2], idPrefix + " Kamen Normal");
+	const uint64_t other = create(*players[3], idPrefix + " 발탄");
+	Check(kor && eng && other, "1 three rooms created");
+	finds(idPrefix + " 카멘", { kor }, "1 korean keyword");
+	finds("멘 하", { kor }, "1 middle of title, with space");
+	finds("kAMEN nORMAL", { eng }, "1 english ignores case");
+	finds(idPrefix, { other, eng, kor }, "1 common keyword -> newest first");
+	finds(idPrefix + " 없는방", {}, "1 no match -> Ok with empty list");
+
+	// 2) 전체 목록 (예전 클라와 같은 요청)
+	const Ids all = idsOf(list(nlohmann::json::object()));
+	auto has = [&](uint64_t id) { return std::find(all.begin(), all.end(), id) != all.end(); };
+	Check(has(kor) && has(eng) && has(other), "2 no keyword -> all rooms");
+	Check(idsOf(list({ {"keyword", ""} })) == all, "2 empty keyword -> all rooms");
+
+	// 3) 잘못된 검색어
+	ExpectResult(A, list({ {"keyword", 1} }), 1, "3 keyword as number -> InvalidRequest");
+	ExpectResult(A, list({ {"keyword", nullptr} }), 1, "3 keyword null -> InvalidRequest");
+	ExpectResult(A, list({ {"keyword", std::string(65, 'x')} }), 1, "3 65 bytes -> InvalidRequest");
+	ExpectResult(A, list({ {"keyword", std::string(64, 'x')} }), 0, "3 64 bytes -> Ok");
+
+	// 4) 없어진 방은 나오지 않는다
+	Check(leave(*players[1]), "4 host leaves");
+	finds(idPrefix + " 카멘", {}, "4 closed room is not found");
+	Check(leave(*players[2]) && leave(*players[3]), "4 others leave");
+
+	// 5) 개수 제한: 52개 중 최근 50개. 잘린 방도 검색으로는 찾는다
+	auto createAll = [&](auto titleOf)
+		{
+			Ids newestFirst;
+			for (int i = 0; i < kPlayers; ++i)
+			{
+				newestFirst.insert(newestFirst.begin(), create(*players[i], titleOf(i)));
+			}
+			return newestFirst;
+		};
+	const Ids capRooms = createAll([&](int i) { return idPrefix + " cap" + std::to_string(i) + "."; });
+	finds(idPrefix + " cap", Ids(capRooms.begin(), capRooms.begin() + 50), "5 52 rooms -> newest 50");
+	finds(idPrefix + " cap0.", { capRooms.back() }, "5 oldest room is found by keyword");
+	bool allLeft = true;
+	for (auto& p : players)
+	{
+		allLeft = leave(*p) && allLeft;
+	}
+	Check(allLeft, "5 all leave");
+
+	// 6) 크기 제한: 제어 문자는 JSON에서 6배(\u0001)로 길어진다. 응답이 버려지지 않고 앞에서부터 담겨 온다
+	const std::string longTitle(64, '\x01');
+	const Ids longRooms = createAll([&](int) { return longTitle; });
+	const Ids got = idsOf(list({ {"keyword", longTitle} }));
+	spdlog::info("[search] size limit: {} rooms", got.size());
+	Check(got.size() > 10 && got.size() < 50 && std::equal(got.begin(), got.end(), longRooms.begin()), "6 body limit -> shorter list, newest first");
+
+	spdlog::info("[search] done: {} failed", g_partyFail);
+}
+
 // ===== 채팅 (DESIGN 4-8): 전체(같은 마을·같은 레이드), 파티, 귓속말, 도배 제한 =====
 void RunChat(const std::string& idPrefix, const std::string& pw)
 {
@@ -2086,6 +2200,7 @@ int main(int argc, char* argv[])
 	//         room     <id> <password>   (5-B: 방 생성·목록. 두 번 돌려서 끊김 정리도 확인)
 	//         party    <idPrefix> <password> (5-C: 계정 <prefix>A~E를 가입·로그인해 입장·퇴장·브로드캐스트·해산 검사)
 	//         join     <idPrefix> <password> (4-7: 계정 <prefix>A~G로 입장 신청·수락·거절·취소·자동 거절 검사)
+	//         search   <idPrefix> <password> (4-9: 계정 <prefix>x0~x51로 방 제목 검색, 목록 개수·크기 제한 검사)
 	//         chat     <idPrefix> <password> (4-8: 계정 <prefix>A~D로 전체·파티·귓속말·도배 제한 검사. MatchServer 폴더에서 실행)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
@@ -2227,6 +2342,17 @@ int main(int argc, char* argv[])
 			RunWorlds(argv[3], argv[4]);
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "search")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> search <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // search는 자기 연결 52개를 따로 만든다
+			RunSearch(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "chat")
 		{
 			if (argc < 5)
@@ -2246,7 +2372,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|chat|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|search|chat|dedi)", mode);
 			return 1;
 		}
 

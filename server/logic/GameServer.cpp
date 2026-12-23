@@ -4,6 +4,8 @@
 #include "logic/World.h"
 
 #include <algorithm>
+#include <string>
+#include <vector>
 #include <sodium.h>
 #include <cmath>
 #include <optional>
@@ -42,6 +44,19 @@ namespace
 		out = s;
 
 		return true;
+	}
+
+	// 영어 대문자만 소문자로 바꾼다. 한글(UTF-8)의 바이트는 모두 0x80 이상이라 건드리지 않는다.
+	std::string ToLowerAscii(std::string s)
+	{
+		for (char& c : s)
+		{
+			if (c >= 'A' && c <= 'Z')
+			{
+				c = static_cast<char>(c - 'A' + 'a');
+			}
+		}
+		return s;
 	}
 	
 	// 본문을 Json 객체로 파싱. 깨졌으면 연결을 끊고 false (응답은 보내지 않는다.)
@@ -365,8 +380,16 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 	}
 
 	case PacketId::C2S_RoomList:
-		HandleRoomList(session);
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleRoomList(session, req);
 		break;
+	}
 
 	case PacketId::C2S_CreateRoom:
 	{
@@ -995,7 +1018,7 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 		});
 }
 
-void GameServer::HandleRoomList(const std::shared_ptr<ISession>& session)
+void GameServer::HandleRoomList(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
 	if (!playerSession || playerSession->state != LoginState::InWorld)
@@ -1004,20 +1027,54 @@ void GameServer::HandleRoomList(const std::shared_ptr<ISession>& session)
 		return;
 	}
 
-	nlohmann::json list = nlohmann::json::array();
+	// keyword는 선택이다. 없거나 비면 전체 목록. (GetString은 빈 문자열을 거절해서 쓰지 않는다)
+	std::string keyword;
+	if (auto it = req.find("keyword"); it != req.end())
+	{
+		if (!it->is_string() || it->get_ref<const std::string&>().size() > kMaxRoomTitleLen)
+		{
+			SendJson(*session, PacketId::S2C_RoomListResult, { {"result",RoomResult::InvalidRequest} });
+			return;
+		}
+		keyword = ToLowerAscii(it->get<std::string>());
+	}
+
+	// 1) 제목에 검색어가 있는 방만 고른다
+	std::vector<const Room*> found;
 	rooms_.ForEach([&](const Room& room)
 		{
-			std::string hostName;
-			for (const RoomMember& member : room.members)
+			if (keyword.empty() || ToLowerAscii(room.title).find(keyword) != std::string::npos)
 			{
-				if (member.sessionId == room.hostSessionId)
-				{
-					hostName = member.name;
-					break;
-				}
+				found.push_back(&room);
 			}
-			list.push_back({ {"roomId", room.roomId}, {"title", room.title}, {"hostName", hostName}, {"memberCount", room.members.size()}, {"maxMembers", kMaxRoomMembers} });
 		});
+
+	// 2) 최근에 만든 방부터. unordered_map은 순서가 없어서, 정렬하지 않으면 잘릴 때 아무 방이나 빠진다
+	std::sort(found.begin(), found.end(), [](const Room* a, const Room* b) { return a->roomId > b->roomId; });
+
+	// 3) 개수와 크기 제한까지만 담는다
+	nlohmann::json list = nlohmann::json::array();
+	size_t bytes = 0;
+	for (const Room* room : found)
+	{
+		std::string hostName;
+		for (const RoomMember& member : room->members)
+		{
+			if (member.sessionId == room->hostSessionId)
+			{
+				hostName = member.name;
+				break;
+			}
+		}
+
+		nlohmann::json entry = { {"roomId", room->roomId}, {"title", room->title}, {"hostName", hostName}, {"memberCount", room->members.size()}, {"maxMembers", kMaxRoomMembers} };
+		bytes += entry.dump().size() + 1; // +1은 쉼표
+		if (list.size() >= kMaxRoomListCount || bytes > kMaxRoomListBytes)
+		{
+			break;
+		}
+		list.push_back(std::move(entry));
+	}
 
 	SendJson(*session, PacketId::S2C_RoomListResult, { {"result",RoomResult::Ok},{"rooms",std::move(list)} });
 }

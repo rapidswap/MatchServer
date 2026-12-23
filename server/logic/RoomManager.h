@@ -13,6 +13,8 @@ constexpr size_t kMaxRoomMembers = 4;
 constexpr size_t kMaxRoomTitleLen = 64; // 한글 21자.
 constexpr size_t kMaxJoinRequest = 3;	// 한 사람이 동시에 신청할 수 있는 방 수.
 constexpr size_t kMaxRoomJoinRequests = 20; // 방 하나의 대기 목록 최대 (RoomUpdate 본문 16KB 제한).
+constexpr size_t kMaxRoomListCount = 50;	// 목록 한 번에 보내는 방 수.
+constexpr size_t kMaxRoomListBytes = 15 * 1024; // 목록 본문 제한. 16KB(kMaxBodySize)를 넘으면 응답을 못 보내므로 여유를 둔다.
 
 // 방 멤버 한 명. 선택할 때 세션에 저장한 캐릭터 정보를 복사해 둔다.
 struct RoomMember

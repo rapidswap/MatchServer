@@ -42,7 +42,7 @@ enum class PacketId : uint16_t
 	S2C_SelectWorldResult		= 33, // {"result":0, "worldId":1}  (실패면 result만. 없는 월드·이미 선택함 → InvalidRequest)
 
 	// 방 (InWorld + 캐릭터 선택 후, 파티방은 월드 공용이라 월드로 거르지 않는다.)
-	C2S_RoomList				= 40, // 본문 없음. 목록은 InWorld면 받을 수 있다 (캐릭터 선택 전이어도)
+	C2S_RoomList				= 40, // {"keyword":"..."} 선택, 0~64바이트(UTF-8). 없거나 비면 전체. 목록은 InWorld면 받을 수 있다 (캐릭터 선택 전이어도)
 	S2C_RoomListResult			= 41, // {"result":0, "rooms":[{"roomId":1,"title":"...","hostName":"...","memberCount":1, "maxMembers":4}]}
 	C2S_CreateRoom				= 42, // {"title":"..."} (1~64바이트).
 	S2C_CreateRoomResult		= 43, // {"result":0, "room":{"roomId":1,"title":"...","state":0,"maxMembers":4,

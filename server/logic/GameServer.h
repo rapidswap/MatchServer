@@ -38,7 +38,7 @@ private:
 	void HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
-	void HandleRoomList(const std::shared_ptr<ISession>& session);
+	void HandleRoomList(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleCreateRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleJoinRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);

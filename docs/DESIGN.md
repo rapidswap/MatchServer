@@ -643,6 +643,16 @@ sequenceDiagram
 | 2 | 언리얼: `EKNetSubsystem` 요청·수신, 최근 기록 보관(맵 이동 후에도 유지), 콘솔 명령 | 예정 |
 | 3 | 언리얼 UI: 채팅창, 채널 선택, 거절 안내 문구 | 예정 |
 
+### 4-9. 방 제목 검색 (2026-12-23)
+새 패킷 없이 `C2S_RoomList`(40)에 선택 필드 `keyword`를 더했다. 응답(41)의 모양은 그대로다.
+
+- 제목에 `keyword`가 들어 있는 방만 보낸다. 영어 대소문자는 구분하지 않는다. 맞는 방이 없으면 `Ok`와 빈 배열이다
+- `keyword`가 없거나 비면 전체 목록이다. 문자열이 아니거나 64바이트를 넘으면 `InvalidRequest`
+  → 예전 클라(`{}`)와 예전 서버(`keyword` 무시) 어느 쪽과 섞여도 목록은 나온다
+- 최근에 만든 방부터(`roomId` 내림차순) 최대 50개(`kMaxRoomListCount`), 본문 15KB(`kMaxRoomListBytes`)까지만 담는다. 전체 목록에도 적용한다
+  → 전에는 방이 많아 본문이 16KB를 넘으면 `SendJson`이 버려서 응답이 아예 오지 않았다. 제목의 따옴표·제어 문자는 JSON에서 길어지므로 개수만으로는 막지 못한다
+- 검색은 서버가 한다 → 목록이 잘려도 검색으로는 오래된 방을 찾을 수 있다. 클라가 받은 목록에서 거르면 잘린 방은 찾지 못한다
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
@@ -655,7 +665,7 @@ sequenceDiagram
   - 20~21: 캐릭터 `C2S_CharacterList`/`S2C_CharacterListResult` (2026-12-01). 요청 본문은 읽지 않고 세션의 accountId로 조회한다 (클라가 보낸 계정 값은 믿지 않는다)
   - 22~23: 캐릭터 선택 `C2S_SelectCharacter`/`S2C_SelectCharacterResult` (5-A)
   - 30~33: 월드 목록·선택 (3-D)
-  - 40~49: 방 목록·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
+  - 40~49: 방 목록(제목 검색은 4-9)·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
   - 50~57: 레이드 시작 (6단계, 4-1)
   - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
   - 70~73: 방 입장 요청 답하기·취소 (4-7). 신청과 결과는 44·45를 쓴다
