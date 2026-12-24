@@ -727,7 +727,7 @@ sequenceDiagram
 ```
 
 #### 설정
-`config/local.json`의 `"matching":{"quickAfterSec":120,"acceptSec":20}` (선택, 1~600초). 로컬에서 시간을 줄일 때 쓴다.
+`config/local.json`의 `"matching":{"quickAfterSec":120,"acceptSec":20}` (선택, 1~600초). 없으면 기본값을 쓴다. `quickAfterSec`의 기본값은 테스트하기 쉽게 **임시로 10초**다(설계값은 2분, `server/db/DbConfig.h`). dummy_client `match`는 수락 대기(20초) 뒤에도 맞춤 매칭이라고 보고 검사하므로, 돌릴 때는 `quickAfterSec`를 120으로 둔다.
 
 #### 단계
 | 단계 | 내용 | 상태 |
