@@ -89,9 +89,21 @@ GameConfig LoadGameConfig(const std::string& path)
 				spdlog::warn("[GameConfig] raid.minMembersToStart must be 1~{}, use {}", kMaxRoomMembers, gameConfig.minMembersToStart);
 			}
 		}
+
+		if (auto sec = raid->find("readyCheckSec"); sec != raid->end())
+		{
+			if (sec->is_number_unsigned() && sec->get<uint64_t>() <= 600)
+			{
+				gameConfig.readyCheckSec = static_cast<uint32_t>(sec->get<uint64_t>());
+			}
+			else
+			{
+				spdlog::warn("[GameConfig] raid.readyCheckSec must be 0~600, use {}", gameConfig.readyCheckSec);
+			}
+		}
 	}
 
-	spdlog::info("[GameConfig] minMembersToStart={}", gameConfig.minMembersToStart);
+	spdlog::info("[GameConfig] minMembersToStart={} readyCheckSec={}", gameConfig.minMembersToStart, gameConfig.readyCheckSec);
 
 	// matching (선택. 로컬 테스트에서 시간을 줄일 때).
 	if (auto matching = json.find("matching"); matching != json.end() && matching->is_object())

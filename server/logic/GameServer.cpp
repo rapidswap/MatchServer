@@ -451,6 +451,18 @@ void GameServer::OnPacket(std::shared_ptr<ISession> session, PacketId id, std::v
 		break;
 	}
 
+	case PacketId::C2S_ReadyResponse:
+	{
+		nlohmann::json req;
+		if (!ParseObject(*session, id, body, req))
+		{
+			return;
+		}
+
+		HandleReadyResponse(session, req);
+		break;
+	}
+
 	case PacketId::C2S_StartMatching:
 		HandleStartMatching(session);
 		break;
@@ -761,6 +773,7 @@ void GameServer::OnTick(std::chrono::steady_clock::time_point now)
 		}
 	}
 
+	TickReadyChecks(now);
 	TickMatching(now);
 }
 
@@ -1330,6 +1343,19 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 		return;
 	}
 
+	// 혼자면 물어볼 사람이 없으므로 바로 시작한다.
+	if (gameConfig_.readyCheckSec > 0 && connectedMembers > 1)
+	{
+		if (!FindIdleRaidDedi() && !launcher_.CanLaunch()) // 다 수락한 뒤에 실패하지 않게 먼저 본다.
+		{
+			SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::NoServerAvailable} });
+			return;
+		}
+		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::Ok} });
+		BeginReadyCheck(*room);
+		return;
+	}
+
 	const StartRaidResult result = TryStartRaid(*room);
 	SendJson(*session, PacketId::S2C_StartRaidResult, { {"result", result} });
 	if (result != StartRaidResult::Ok)
@@ -1338,6 +1364,127 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 	}
 	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }, session->Id());
 	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
+}
+
+void GameServer::BeginReadyCheck(Room& room)
+{
+	room.state = RoomState::ReadyCheck;
+	room.readyCheckId = nextReadyCheckId_++;
+	room.startedAt = std::chrono::steady_clock::now();
+	room.readyAccepted.clear();
+
+	nlohmann::json asked = nlohmann::json::array();
+	for (const RoomMember& member : room.members)
+	{
+		if (member.sessionId == 0)
+		{
+			continue; // 오프라인 자리는 이번 레이드에 안 가므로 묻지 않는다.
+		}
+		asked.push_back(member.characterId);
+		if (member.sessionId == room.hostSessionId)
+		{
+			room.readyAccepted.push_back(member.characterId);
+		}
+	}
+
+	spdlog::info("[Raid] room {} ready check {} started ({} members)", room.roomId, room.readyCheckId, asked.size());
+	BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} });
+	BroadcastRoom(room, PacketId::S2C_ReadyCheck, { {"checkId", room.readyCheckId}, {"acceptSec", gameConfig_.readyCheckSec},
+		{"members", std::move(asked)}, {"accepted", room.readyAccepted} });
+}
+
+void GameServer::EndReadyCheck(Room& room)
+{
+	room.state = RoomState::Waiting;
+	room.readyCheckId = 0;
+	room.readyAccepted.clear();
+}
+
+void GameServer::CancelReadyCheck(Room& room, CancelReason reason, const std::vector<uint64_t>& characterIds)
+{
+	if (room.state != RoomState::ReadyCheck)
+	{
+		return;
+	}
+
+	spdlog::info("[Raid] room {} ready check {} cancelled (reason={})", room.roomId, room.readyCheckId, static_cast<int>(reason));
+	EndReadyCheck(room);
+	BroadcastRoom(room, PacketId::S2C_StartCancelled, { {"reason", reason}, {"characterIds", characterIds} });
+	BroadcastRoom(room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(room)} });
+}
+
+void GameServer::HandleReadyResponse(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
+{
+	uint64_t checkId = 0;
+	bool accept = false;
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	Room* room = (playerSession && playerSession->roomId != 0) ? rooms_.Find(playerSession->roomId) : nullptr;
+
+	// 끝난 창에 늦게 누른 답이 새 준비 확인에 적용되지 않게 번호를 비교한다. 창은 이미 55나 48로 닫혔으므로 응답하지 않는다.
+	if (!room || !GetUInt(req, "checkId", UINT64_MAX, checkId) || !GetBool(req, "accept", accept)
+		|| room->state != RoomState::ReadyCheck || room->readyCheckId != checkId)
+	{
+		spdlog::info("[Raid] session {} ready response ignored", session->Id());
+		return;
+	}
+
+	const uint64_t characterId = playerSession->character.characterId;
+	if (!accept)
+	{
+		CancelReadyCheck(*room, CancelReason::Declined, { characterId }); // 이미 수락한 사람도 시작 전에는 마음을 바꿀 수 있다.
+		return;
+	}
+
+	if (std::find(room->readyAccepted.begin(), room->readyAccepted.end(), characterId) != room->readyAccepted.end())
+	{
+		return; // 버튼 연타. 한 사람이 두 번 세어지면 안 된다.
+	}
+	room->readyAccepted.push_back(characterId);
+	BroadcastRoom(*room, PacketId::S2C_ReadyState, { {"checkId", checkId}, {"characterId", characterId} });
+
+	const size_t connectedMembers = std::count_if(room->members.begin(), room->members.end(),
+		[](const RoomMember& member) { return member.sessionId != 0; });
+	if (room->readyAccepted.size() < connectedMembers)
+	{
+		return;
+	}
+
+	// 모두 수락. 기다리는 사이 레이드 서버가 없어졌을 수 있다.
+	const uint64_t finishedCheckId = room->readyCheckId;
+	const StartRaidResult result = TryStartRaid(*room);
+	if (result != StartRaidResult::Ok)
+	{
+		CancelReadyCheck(*room, result == StartRaidResult::NoServerAvailable ? CancelReason::NoServer : CancelReason::ServerFailed, {});
+		return;
+	}
+
+	room->readyCheckId = 0;
+	room->readyAccepted.clear();
+	spdlog::info("[Raid] room {} ready check {} all accepted", room->roomId, finishedCheckId);
+	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room", RoomToJson(*room)} }); // Starting. 방장은 51을 이미 받았으므로 방장에게도 보낸다.
+	RejectAllJoinRequests(*room, RoomResult::RoomInGame);
+}
+
+void GameServer::TickReadyChecks(std::chrono::steady_clock::time_point now)
+{
+	rooms_.ForEach([&](Room& room)
+		{
+			if (room.state != RoomState::ReadyCheck || now - room.startedAt < std::chrono::seconds(gameConfig_.readyCheckSec))
+			{
+				return;
+			}
+
+			std::vector<uint64_t> noAnswer;
+			for (const RoomMember& member : room.members)
+			{
+				if (member.sessionId != 0
+					&& std::find(room.readyAccepted.begin(), room.readyAccepted.end(), member.characterId) == room.readyAccepted.end())
+				{
+					noAnswer.push_back(member.characterId);
+				}
+			}
+			CancelReadyCheck(room, CancelReason::ReadyTimeout, noAnswer); // 방을 지우지 않으므로 ForEach 안에서 불러도 된다.
+		});
 }
 
 DediInfo* GameServer::FindIdleRaidDedi()
@@ -2512,6 +2659,8 @@ void GameServer::LeaveRoom(PlayerSession& playerSession)
 		CancelStart(*room, CancelReason::MemberLeft, true);
 	}
 
+	CancelReadyCheck(*room, CancelReason::MemberLeft, { playerSession.character.characterId }); // 준비 확인 중 이탈도 빼기 전에.
+
 	std::erase_if(room->members, [sessionId](const RoomMember& member)
 		{
 			return member.sessionId == sessionId;
@@ -2612,6 +2761,8 @@ bool GameServer::MakeMemberOffline(PlayerSession& playerSession, uint64_t raidDe
 	{
 		return false;
 	}
+
+	CancelReadyCheck(*room, CancelReason::MemberLeft, { it->characterId }); // 답할 수 없게 되므로 자리를 비우기 전에.
 
 	it->sessionId = 0;
 	it->disconnected = true;
@@ -2723,6 +2874,7 @@ bool GameServer::TryRejoinRaid(PlayerSession& playerSession)
 		foundRoom->hostSessionId = sessionId; // 접속한 사람이 없던 방이면 돌아온 사람이 방장.
 	}
 	playerSession.roomId = foundRoom->roomId;
+	CancelReadyCheck(*foundRoom, CancelReason::MemberReturned, { characterId }); // 묻지 않은 사람이 레이드로 끌려가지 않게.
 	RemoveJoinRequests(sessionId); // SetRoomId를 거치지 않으므로 여기서 직접.
 
 	// 돌아갈 레이드 데디가 아직 레이드 중이어야 재입장한다. 아니면 파티에 포함된 채 마을로 (호출한 쪽이 SendToTown).

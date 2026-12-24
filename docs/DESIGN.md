@@ -115,7 +115,7 @@ CREATE TABLE accounts (
 ```
 방:   Waiting ─StartRaid→ ReadyCheck ─전원 수락→ Starting ─전원 도착→ InGame ─Result→ Waiting
               ReadyCheck/Starting 에서 시간 초과·거절·이탈·서버 없음·Ack 실패·게이트 초과 → Waiting (StartCancelled)
-              (1차는 ReadyCheck 없이 Waiting → Starting)
+              (ReadyCheck는 `raid.readyCheckSec`가 0이거나 혼자면 건너뛴다 → 4-11)
 
 데디: Idle ─Allocate→ Reserved ─Ack→ WaitingForPlayers ─전원 PostLogin→ InGame ─Result→ Idle
       Reserved: Ack 5초 없음 → 취소, Idle / WaitingForPlayers: 60초 초과 → Aborted
@@ -140,7 +140,7 @@ CREATE TABLE accounts (
 
 | 항목 | 값 | 이유 |
 |---|---|---|
-| 준비 확인 | 15초 | 사람이 반응하는 시간 |
+| 준비 확인 | `raid.readyCheckSec`, 권장 20초 (매칭 수락과 같게, 4-11) | 사람이 반응하는 시간 |
 | Ack 대기 | 5초 | LAN 왕복은 짧다. 넘으면 데디 이상 |
 | 티켓 만료 | 30초 (TravelToRaid 송신부터) | PreLogin은 맵 로딩 전에 일어난다 |
 | 도착 게이트 | 60초 (Ack부터) | 티켓 만료 + 로딩 시간보다 길어야 "만료"로 오판하지 않는다 |
@@ -155,10 +155,10 @@ CREATE TABLE accounts (
 |---|---|---|---|
 | 50 | `C2S_StartRaid` | 없음 | 방장 |
 | 51 | `S2C_StartRaidResult` | `{"result"}` Ok, NotHost, NotEnoughMembers, AlreadyStarting, NoServerAvailable | 방장에게만 |
-| 52 | `S2C_ReadyCheck` | `{"deadlineSec":15}` | 전원, 2차 |
-| 53 | `C2S_ReadyResponse` | `{"accept":true}` | 2차 |
-| 54 | `S2C_ReadyState` | `{"characterId","accept"}` | 전원, 2차 |
-| 55 | `S2C_StartCancelled` | `{"reason","characterIds":[...]}` reason: ReadyTimeout, Declined, MemberLeft, NoServer, ServerFailed, PlayersMissing | 전원 |
+| 52 | `S2C_ReadyCheck` | `{"checkId","acceptSec","members":[...],"accepted":[...]}` | 전원 (4-11) |
+| 53 | `C2S_ReadyResponse` | `{"checkId","accept"}` | (4-11) |
+| 54 | `S2C_ReadyState` | `{"checkId","characterId"}` | 전원, 수락할 때마다 (4-11) |
+| 55 | `S2C_StartCancelled` | `{"reason","characterIds":[...]}` reason: MemberLeft, ServerFailed, PlayersMissing, ReadyTimeout, Declined, NoServer, MemberReturned. characterIds는 준비 확인 취소 때만 | 전원 |
 | 56 | `S2C_TravelToRaid` | `{"address":"ip:port","ticket","matchId"}` | 각자 자기 티켓만 |
 | 57 | `S2C_RaidEnded` | `{"reason"}` | 전원, 3차 |
 
@@ -183,7 +183,7 @@ CREATE TABLE accounts (
 | 차수 | 내용 | 완료 기준 |
 |---|---|---|
 | 1차 (12/7 목표) | 데디 등록·하트비트(100/200/101), StartRaid → Allocate → Ack → TravelToRaid, 데디 PreLogin 티켓 검사, 방 `state` | 클라 2개(min 1~2)가 데디 맵에 들어감, 잘못된 티켓 거절 |
-| 2차 | 준비 확인(52~54), 게이트 초과 Aborted, StartCancelled 전체 | 안 누른 사람 이름 표시, 안 온 사람 때문에 취소 |
+| 2차 | 준비 확인(52~54, 4-11에서 구현), 게이트 초과 Aborted, StartCancelled 전체 | 안 누른 사람 이름 표시, 안 온 사람 때문에 취소 |
 | 3차 | 방장 위임, 레이드 중 이탈 → 종료 → 복귀(57/104), S2D_Kick, 데디 재접속 | 한 명 튕기면 전원 파티창(L_Town) |
 | 4차 | 프로세스 실행기(A2) | 데디를 손으로 안 켜도 됨 |
 
@@ -213,9 +213,9 @@ CREATE TABLE accounts (
 **데이터·enum**
 
 ```
-RoomState: Waiting=0, (ReadyCheck=1, 2차), Starting=2, InGame=3   — 방 JSON에 "state"
+RoomState: Waiting=0, ReadyCheck=1, Starting=2, InGame=3   — 방 JSON에 "state"
 StartRaidResult: Ok=0, InvalidRequest=1, ServerError=5, NotHost=20, NotEnoughMembers=21, AlreadyStarting=22, NoServerAvailable=23
-CancelReason: MemberLeft=1, ServerFailed=2, PlayersMissing=3   (2차: ReadyTimeout, Declined)
+CancelReason: MemberLeft=1, ServerFailed=2, PlayersMissing=3, ReadyTimeout=4, Declined=5, NoServer=6, MemberReturned=7
 RoomResult::RoomInGame=12
 ```
 
@@ -737,6 +737,54 @@ sequenceDiagram
 | 1-3 | MatchServer: 모두 수락하면 방 생성, 레이드 시작. 빈 레이드 서버가 없으면 다시 대기 | 구현 (2026-12-23) |
 | 2 | 언리얼: `EKNetSubsystem` 요청·수신, 콘솔 명령 | 예정 |
 | 3 | 언리얼 UI: 매칭 버튼, 맞춤·빠른 표시, 수락 창 | 예정 |
+
+### 4-11. 파티방 준비 확인 (2026-12-24)
+방장이 시작을 누르면 접속 중인 멤버 모두에게 수락 창을 띄우고, 모두 수락해야 레이드 서버를 할당한다.
+
+#### 결정
+- 방장은 시작을 누른 것이 수락이다. 혼자면 묻지 않고 바로 시작한다
+- 한 명이라도 거절하거나 제한 시간이 지나거나 나가면 바로 취소하고 방은 유지한다. 누구 때문인지 `characterIds`로 알린다
+  → 매칭과 달리 아는 사람끼리라 누가 막았는지 보여 주는 편이 낫다
+- 오프라인 자리는 묻지 않고 빼고 시작한다 (기존 시작 규칙과 같다). 묻는 동안 돌아오면 취소한다(`MemberReturned`)
+  → 그대로 두면 묻지 않은 사람에게도 티켓이 나가 마을 입장 중에 레이드로 끌려간다
+- 레이드 서버가 없으면 묻지 않고 `NoServerAvailable`. 묻는 동안 없어지면 `NoServer`로 취소
+- 답에는 `checkId`가 있어야 한다. 끝난 창에 늦게 누른 답이 다음 준비 확인에 적용되지 않는다. 맞지 않는 답은 무시한다(응답 없음)
+- 묻는 동안 새 입장 신청과 방장의 수락은 `RoomInGame`으로 거절한다. 이미 한 신청은 남아 있다가 시작되면 거절되고, 취소되면 그대로 다시 답할 수 있다
+- 자동 매칭으로 모인 첫 레이드는 이미 4명이 수락했으므로 묻지 않는다. 그 방에서 방장이 다시 시작하면 묻는다
+
+#### 시퀀스
+```mermaid
+sequenceDiagram
+    participant H as 방장
+    participant S as MatchServer
+    participant M as 멤버
+    H->>S: C2S_StartRaid (50)
+    S->>H: S2C_StartRaidResult Ok (51)
+    S->>H: RoomUpdate ReadyCheck (48), S2C_ReadyCheck (52)
+    S->>M: RoomUpdate ReadyCheck (48), S2C_ReadyCheck (52)
+    M->>S: C2S_ReadyResponse (53)
+    S->>H: S2C_ReadyState (54)
+    S->>M: S2C_ReadyState (54)
+    alt 모두 수락
+        S->>S: TryStartRaid
+        S->>H: RoomUpdate Starting (48)
+        S->>M: RoomUpdate Starting (48)
+    else 거절·시간 초과·이탈·서버 없음
+        S->>H: S2C_StartCancelled (55), RoomUpdate Waiting (48)
+        S->>M: S2C_StartCancelled (55), RoomUpdate Waiting (48)
+    end
+```
+
+#### 설정
+`config/local.json`의 `"raid":{"readyCheckSec":20}` (0~600초). 없으면 0이고, 0이면 준비 확인 없이 바로 시작한다.
+→ 수락 창이 없는 클라는 답할 수 없어 레이드를 시작하지 못한다. 클라 UI가 배포된 뒤에 켠다.
+
+#### 단계
+| 단계 | 내용 | 상태 |
+|---|---|---|
+| 1 | MatchServer, dummy_client `ready` (`readyCheckSec` > 0 필요) | 구현 (2026-12-24) |
+| 2 | 언리얼 `UEKNetSubsystem` 연동, 콘솔 명령 | 구현, 게임 안 확인 전 |
+| 3 | 언리얼 UI: 수락 창 | 예정 |
 
 ## 5. 패킷 (shared/PacketDefs.h)
 

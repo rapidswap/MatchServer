@@ -36,7 +36,7 @@ struct Room
 	std::string title;
 	uint64_t hostSessionId = 0;
 	std::vector<RoomMember> members;
-	std::vector<RoomMember> joinRequests; // 방장의 응답을 기다리는 신청자, 신청 순서. Waiting일 때만 있다.
+	std::vector<RoomMember> joinRequests; // 방장의 응답을 기다리는 신청자, 신청 순서. Waiting, ReadyCheck일 때만 있다 (ReadyCheck에서는 답할 수 없고, 시작되면 전부 거절).
 
 	// 레이드 시작. BeginStart / ResetStart에서만 바꾼다.
 	RoomState state = RoomState::Waiting;
@@ -44,7 +44,10 @@ struct Room
 	uint64_t dediSessionId = 0;							// 할당한 데디 (DediInfo.roomId와 짝).
 	uint16_t launchingPort = 0;							// 부팅 대기 중인 레이드 데디 포트 (dediSessionId == 0 일때).
 
-	std::chrono::steady_clock::time_point startedAt;	// Ack 5초·도착 70초 기준
+	uint64_t readyCheckId = 0;							// 지금 준비 확인 번호. 0 = 없음. BeginReadyCheck / EndReadyCheck에서만 바꾼다.
+	std::vector<uint64_t> readyAccepted;				// 수락한 characterId.
+
+	std::chrono::steady_clock::time_point startedAt;	// 준비 확인 제한 시간, Ack 5초·도착 70초 기준
 	bool acked = false;
 	bool inCombat = false;								// 레이드 데디가 보고한 전투 여부 (D2S_Status "phase"). InGame일 때만 의미. false(정비소)면 나가기 허용.
 	std::unordered_map<uint64_t, std::string> tickets;	// characterId -> ticket. Travel 보낸 뒤 비운다.

@@ -55,6 +55,17 @@ private:
 	// 클라에 알리는 것은 호출한 쪽이 한다.
 	StartRaidResult TryStartRaid(Room& room);
 
+	// 준비 확인: 방장이 시작하면 접속 중인 멤버에게 수락을 받는다 (raid.readyCheckSec가 0이면 쓰지 않는다).
+	void HandleReadyResponse(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	// 방을 ReadyCheck로 바꾸고 전원에게 수락 창을 띄운다. 방장은 수락한 것으로 친다.
+	void BeginReadyCheck(Room& room);
+	// 준비 확인을 끝내고 방을 Waiting으로 되돌린다. 클라에는 알리지 않는다.
+	void EndReadyCheck(Room& room);
+	// 준비 확인 취소. characterIds는 취소의 원인이 된 멤버. 전원에게 StartCancelled + RoomUpdate(Waiting). ReadyCheck가 아니면 아무것도 안 한다.
+	void CancelReadyCheck(Room& room, CancelReason reason, const std::vector<uint64_t>& characterIds);
+	// 매 틱: 수락 시간 초과.
+	void TickReadyChecks(std::chrono::steady_clock::time_point now);
+
 	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleStartMatching(const std::shared_ptr<ISession>& session);
@@ -199,6 +210,8 @@ private:
 	SessionManager sessions_;
 
 	RoomManager rooms_;
+
+	uint64_t nextReadyCheckId_ = 1;
 
 	uint64_t nextMatchId_ = 1;	// 레이드 시작마다 발급 (1차-b)
 
