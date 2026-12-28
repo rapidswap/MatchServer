@@ -166,7 +166,7 @@ CREATE TABLE accounts (
 
 | 번호 | 이름 | 본문 | 비고 |
 |---|---|---|---|
-| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role","worldId"(선택)}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음. worldId는 4-3 |
+| 100 | `D2S_Register` | `{"instanceId","ip","port","build","key","role","worldId"(선택),"launchId"(선택)}` | 시작·재접속마다. 연결의 첫 패킷, key가 틀리면 응답 없이 끊음. worldId는 4-3, launchId는 실행기 프로세스 식별 |
 | 200 | `S2D_RegisterAck` | `{"serverId"}` | 번호는 서버가 정한다 |
 | 101 | `D2S_Status` | `{"state","players","phase"}` | 2초마다, 하트비트 겸용. phase는 레이드 전투 중 1·정비소 0, 없으면 1 (2026-12-16) |
 | 201 | `S2D_Allocate` | `{"matchId","roomId","expireSec":30,"players":[{"characterId","ticket","name","classId"}]}` | |
@@ -278,7 +278,7 @@ sequenceDiagram
 | 상황 | 처리 | 클라 |
 |---|---|---|
 | 마을 데디 없음 | | `S2C_TownEnterFailed{1 NoServer}` |
-| 캐릭터 미선택·방 안·이미 이동 중 | | `{4 InvalidRequest}` |
+| 캐릭터 미선택·진행 중 방(`Starting`/`InGame`)·이미 이동 중 | | `{4 InvalidRequest}` |
 | 데디 `ok:false` | 위치 None으로 | `{2 ServerFailed}` |
 | Ack 5초 초과 | 그 마을 데디 연결을 끊는다 | `{2 ServerFailed}` |
 | 마을 데디 끊김 | 그 데디로 가던 플레이어 전부 실패 처리 | `{2 ServerFailed}` |
@@ -461,7 +461,7 @@ sequenceDiagram
   → Ack만 보고 `InRaid`로 두면 이동에 실패한 사람이 레이드가 끝날 때까지 어디에도 없는 상태로 남는다
 - 레이드 중 클라 TCP가 끊기거나 중복 로그인으로 밀려나 자리를 남길 때, 레이드 데디에 `S2D_Kick`(202)을 보내 게임 연결도 끊는다 (2026-12-17)
   → MatchServer 없이 레이드를 계속하면 끝난 뒤 `C2S_LeaveRaid`를 보낼 수 없다. 끊고 다시 켜서 재입장하는 한 가지 길로 통일한다. 크래시라면 데디에 남은 옛 연결을 타임아웃 전에 정리하는 효과도 있다
-- 레이드는 그 레이드 안에 **접속한 사람**(`InRaid`, `RaidRejoinPending`)이 0명이 되는 순간 끝난다. `C2S_LeaveRaid` 뒤와 레이드 중 끊김 뒤에 서버가 확인하고 `S2D_Cancel{matchId}`를 보낸다(`EndRaidIfEmpty`). 오프라인 자리는 세지 않는다. 전원이 끊긴 경우도 바로 끝낸다 (2026-12-17 개정)
+- 레이드는 그 레이드 안에 **접속한 사람**(`InRaid`, `RaidRejoinPending`, 마을 복귀 중 `TownPending`)이 0명이 되는 순간 끝난다. 마을 도착(`D2S_PlayerJoined`) 뒤와 레이드·복귀 중 끊김 뒤에 서버가 확인하고 `S2D_Cancel{matchId}`를 보낸다(`EndRaidIfEmpty`). 오프라인 자리는 세지 않는다. 전원이 끊긴 경우도 바로 끝낸다 (2026-12-28 개정)
   → 남은 사람이 다 나간 레이드에 끊겼던 사람만 혼자 돌아가는 일이 없게 한다. 재입장은 "파티원이 아직 싸우고 있는 레이드"로만 한다
   → 데디 기준(그 데디를 가리키는 세션)으로 센다. 클리어 뒤 `ResetStart`가 방의 데디 링크와 matchId를 지우므로 방으로는 찾을 수 없다. matchId는 나가거나 끊긴 세션의 `raidMatchId`를 쓴다
   - 레이드 데디의 90초 유예(`RaidEmptyGraceSec`)는 MatchServer 연결을 잃어 Cancel을 못 받을 때의 안전장치로만 남는다
