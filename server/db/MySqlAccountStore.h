@@ -36,6 +36,8 @@ public:
 
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
 
+	virtual void SaveRaidClear(RaidClearRecord record, RaidClearCallback raidClearCallback) override;
+
 private:
 	// 요청을 DB 대기열에 넣을 자리를 잡는다. 가득 찼으면 false (호출한 쪽이 ServerError로 응답). 로직 스레드에서만 호출.
 	bool TryReserveJob();
@@ -67,6 +69,11 @@ private:
 
 	// 실패해도 에러 로그만 남긴다.
 	void DoSaveTownPosition(uint64_t characterId, TownPosition pos);
+
+	// 클리어와 멤버를 한 트랜잭션으로 저장한다. 0이면 실패.
+	uint64_t InsertRaidClear(const RaidClearRecord& record);
+	// 전 서버 최초 클리어. outClearId와 out을 채운다. 실패하면 false.
+	bool LoadFirstRaidClear(uint64_t& outClearId, RaidClearRecord& out);
 
 private:
 	DbConfig config_;

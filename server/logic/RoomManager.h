@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PacketDefs.h"
+#include "IAccountStore.h"
 
 #include <chrono>
 #include <cstddef>
@@ -48,6 +49,7 @@ struct Room
 	bool acked = false;
 	bool inCombat = false;								// 레이드 데디가 보고한 전투 여부 (D2S_Status "phase"). InGame일 때만 의미. false(정비소)면 나가기 허용.
 	std::unordered_map<uint64_t, std::string> tickets;	// characterId -> ticket. Travel 보낸 뒤 비운다.
+	std::vector<RaidClearMember> starters;				// 이번 레이드를 같이 시작한 사람. 도중에 끊기거나 나가도 남아 클리어로 기록된다.
 };
 
 class RoomManager

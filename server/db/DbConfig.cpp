@@ -89,9 +89,21 @@ GameConfig LoadGameConfig(const std::string& path)
 				spdlog::warn("[GameConfig] raid.minMembersToStart must be 1~{}, use {}", kMaxRoomMembers, gameConfig.minMembersToStart);
 			}
 		}
+
+		if (auto lock = raid->find("weeklyLock"); lock != raid->end())
+		{
+			if (lock->is_boolean())
+			{
+				gameConfig.weeklyLock = lock->get<bool>();
+			}
+			else
+			{
+				spdlog::warn("[GameConfig] raid.weeklyLock must be true/false, use {}", gameConfig.weeklyLock);
+			}
+		}
 	}
 
-	spdlog::info("[GameConfig] minMembersToStart={}", gameConfig.minMembersToStart);
+	spdlog::info("[GameConfig] minMembersToStart={} weeklyLock={}", gameConfig.minMembersToStart, gameConfig.weeklyLock);
 
 	// matching (선택. 로컬 테스트에서 시간을 줄일 때).
 	if (auto matching = json.find("matching"); matching != json.end() && matching->is_object())

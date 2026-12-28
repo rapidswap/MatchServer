@@ -50,6 +50,7 @@ CREATE TABLE accounts (
   - 서버는 `nickname` 필드를 무시하므로 서버를 먼저 배포하고 언리얼을 나중에 바꿔도 가입이 깨지지 않는다
 - 2026-12-18: 캐릭터 위치 테이블 `character_positions` 추가 (V004, 4-4). 키 `(character_id, zone_id)`, 값 `x`·`y`·`z`·`yaw` (FLOAT). `zone_id` 1 = 마을. 행이 없으면 저장 위치 없음
   - 읽기는 `ListCharacters`의 `LEFT JOIN ... ON ... AND zone_id = 1`, 쓰기는 `SaveTownPosition`(`INSERT ... ON DUPLICATE KEY UPDATE`)
+- 2026-12-28: 레이드 클리어 기록 `raid_clears`, `raid_clear_members` 추가 (V005, 4-12)
 
 ## 4. 데디 서버 연동
 
@@ -696,7 +697,7 @@ stateDiagram-v2
 | 패킷 | 본문 | 비고 |
 |---|---|---|
 | `C2S_StartMatching` 90 | 없음 | |
-| `S2C_MatchingFailed` 91 | `{"result"}` | 90·92·95가 거절됐을 때만. 1 `InvalidRequest`, 2 `CheckExpired`(이미 끝난 수락 창) |
+| `S2C_MatchingFailed` 91 | `{"result"}` | 90·92·95가 거절됐을 때만. 1 `InvalidRequest`, 2 `CheckExpired`(이미 끝난 수락 창), 3 `RaidLocked`(이번 주에 이미 클리어, 4-12) |
 | `C2S_CancelMatching` 92 | 없음 | 대기 중일 때만. 수락 창에서는 95로 거절한다 |
 | `S2C_MatchingState` 93 | `{"state","mode","waitedSec","reason"}` | `state` 0 없음, 1 대기. `mode`(0 맞춤, 1 빠른)와 `waitedSec`은 대기일 때만. 빠른 매칭으로 바뀔 때도 한 번 온다 |
 | `S2C_MatchFound` 94 | `{"checkId","acceptSec","total"}` | 수락 창을 띄운다 (93을 대신한다) |
@@ -738,6 +739,60 @@ sequenceDiagram
 | 2 | 언리얼: `EKNetSubsystem` 요청·수신, 콘솔 명령 | 예정 |
 | 3 | 언리얼 UI: 매칭 버튼, 맞춤·빠른 표시, 수락 창 | 예정 |
 
+### 4-12. 레이드 클리어 기록과 주간 입장 제한 (2026-12-28)
+클리어를 DB에 남긴다. 그 기록으로 전 서버 최초 클리어를 알려 주고, 이번 주에 깬 캐릭터가 레이드를 다시 시작하지 못하게 한다. (4-11은 준비 확인 브랜치가 쓴다)
+
+#### 결정
+- **최초 클리어**는 전 서버에서 가장 먼저 깬 파티 하나다. 따로 표시하지 않고 `clear_id`가 가장 작은 기록으로 판단한다
+  → DB 스레드 하나가 차례로 저장하므로 두 파티가 동시에 깨도 최초는 하나로 정해진다
+- **같이 시작한 사람은 모두 클리어**다. 도중에 끊기거나, 죽어 있거나, 방을 나갔어도 포함한다. 명단은 시작할 때(`BeginStart`) `Room::starters`에 적어 둔다
+  → 클리어 시점의 방 멤버로 정하면 나간 사람이 빠진다. 시작할 때 오프라인이던 자리는 레이드에 가지 않았으므로 들어가지 않는다
+- **초기화는 매주 수요일 06:00 (한국 시간)**. 기록을 지우지 않고, 마지막 클리어 시각이 가장 최근 초기화 시각보다 뒤인지 비교한다 (`server/logic/WeeklyReset.h`)
+  → 초기화 작업이 없으니 그 시각에 서버가 꺼져 있어도 놓치지 않는다. UTC로만 계산해 서버 PC의 시간대 설정과 상관없다
+- 막는 곳은 **방장의 시작**과 **매칭 신청**이다. 방 생성과 입장은 막지 않는다. 접속 중인 멤버 중 한 명이라도 잠겨 있으면 시작하지 않고, 누구인지와 남은 시간을 방장에게 알려 준다
+- 매칭은 모두 수락해 시작하기 직전에도 다시 본다
+  → 레이드를 먼저 나와 매칭하는 사이에 남은 파티가 깨면 그 사람도 잠긴다
+- 이미 시작한 레이드로 돌아가는 재입장은 막지 않는다
+- 클리어 시각은 메모리(`clearedAt_`)에도 둔다
+  → 이미 접속한 세션은 DB를 다시 읽지 않는다. DB 저장이 늦거나 실패해도 서버가 켜져 있는 동안은 잠긴다
+- 저장에 실패하면 캐릭터 ID와 시각을 오류 로그에 남긴다. 자동으로 다시 저장하지는 않는다
+
+#### DB (V005)
+- `raid_clears(clear_id, raid_id, cleared_at)`: 파티 한 번의 클리어. `raid_id` 1 = 카멘
+- `raid_clear_members(clear_id, character_id, slot, class_id, name)`: 같이 시작한 사람. 이름과 클래스는 그때 값이고, 캐릭터가 지워져도 남도록 `characters`에 FK를 걸지 않는다
+- 저장은 두 테이블을 한 트랜잭션으로. 읽기는 `ListCharacters`가 캐릭터마다 마지막 클리어 시각을 함께 가져온다
+
+#### 흐름
+```mermaid
+sequenceDiagram
+    participant R as 레이드 데디
+    participant S as MatchServer
+    participant DB as MySQL
+    participant C as 레이드 안의 클라
+    R->>S: D2S_Result {Cleared}
+    S->>S: starters 전원 잠금, 방 Waiting
+    S->>C: S2C_RoomUpdate
+    S->>DB: 클리어 저장, 최초 기록 조회
+    DB-->>S: 최초인지, 최초 기록
+    S->>C: S2C_RaidCleared {firstClear, record}
+    Note over C,S: 같은 주에 다시 시작
+    C->>S: C2S_StartRaid
+    S->>C: S2C_StartRaidResult {RaidLocked, characterIds, resetInSec}
+```
+
+#### 패킷
+| 패킷 | 본문 | 비고 |
+|---|---|---|
+| `S2C_RaidCleared` 58 | `{"matchId","firstClear","record":{"clearedAt","members":[{"characterId","name","classId"}]}}` | 그 레이드 안에 있는 사람에게 (방을 나갔어도). `firstClear`는 이번이 최초인지, `record`는 최초 클리어 기록. 저장에 실패하면 `record`가 없다. `clearedAt`은 유닉스 초 |
+| `S2C_StartRaidResult` 51 | `{"result":24,"characterIds","resetInSec"}` | `RaidLocked 24`. 잠긴 멤버와 초기화까지 남은 초 |
+| `S2C_MatchingFailed` 91 | `{"result":3,"resetInSec"}` | `RaidLocked 3` |
+
+#### 설정
+`config/local.json`의 `"raid":{"weeklyLock":false}`로 입장 제한만 끈다 (기본 `true`). 끄더라도 클리어는 기록된다. 반복 테스트할 때 쓴다.
+
+#### 확인
+dummy_client `clear`와, 서버를 다시 켠 뒤 `clearcheck` (같은 계정). 초기화 시각 계산은 `WeeklyReset.h`의 `static_assert`로 컴파일할 때 확인한다. 게임에서는 아직 확인하지 않았다.
+
 ## 5. 패킷 (shared/PacketDefs.h)
 
 프레임: `[uint16 BodyLen][uint16 PacketId][Body]`. 본문은 우선 JSON, 이후 Protobuf로 교체 가능.
@@ -751,7 +806,7 @@ sequenceDiagram
   - 22~23: 캐릭터 선택 `C2S_SelectCharacter`/`S2C_SelectCharacterResult` (5-A)
   - 30~33: 월드 목록·선택 (3-D)
   - 40~49: 방 목록(제목 검색은 4-9)·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
-  - 50~57: 레이드 시작 (6단계, 4-1)
+  - 50~57: 레이드 시작 (6단계, 4-1), 58: 레이드 클리어 알림 `S2C_RaidCleared` (4-12)
   - 60~64: 마을 입장 `S2C_TravelToTown`/`S2C_TownEnterFailed`/`C2S_TownEnterFailed`/`C2S_LeaveRaid`/`C2S_EnterTown` (4-2, 63은 미구현)
   - 70~73: 방 입장 요청 답하기·취소 (4-7). 신청과 결과는 44·45를 쓴다
   - 80~82: 채팅 (4-8)

@@ -2667,6 +2667,199 @@ void RunMatchQuick(const std::string& idPrefix, const std::string& pw)
 	spdlog::info("[matchquick] done: {} failed", g_partyFail);
 }
 
+// 레이드 클리어 기록과 주간 입장 제한 (raid.weeklyLock true, minMembersToStart 1 필요).
+// afterRestart: 같은 계정으로 서버를 다시 켠 뒤 실행. DB에서 읽은 기록으로도 막히는지 본다
+void RunClear(const std::string& idPrefix, const std::string& pw, bool afterRestart)
+{
+	using enum PacketId;
+	enum { A, B, C, D };
+	using Ids = std::vector<uint64_t>;
+	const nlohmann::json none = nlohmann::json::object();
+	constexpr int kWeek = 7 * 24 * 60 * 60;
+
+	MatchBench t;
+	if (!t.Setup(idPrefix, pw, { 1, 2, 3, 4 }))
+	{
+		++g_partyFail;
+		return;
+	}
+
+	// 원하는 패킷이 올 때까지 다른 패킷은 건너뛴다
+	const auto until = [&](int i, PacketId id)
+		{
+			for (int n = 0; n < 10; ++n)
+			{
+				auto pkt = t.Next(i, 2000);
+				if (!pkt)
+				{
+					break;
+				}
+				if (pkt->first == static_cast<uint16_t>(id))
+				{
+					return pkt->second;
+				}
+			}
+			return nlohmann::json(nlohmann::json::value_t::discarded);
+		};
+	const auto drain = [&](const std::vector<int>& who) { for (int i : who) { Drain(t.P(i)); } };
+	const auto createRoom = [&](int i)
+		{
+			const nlohmann::json made = Request(t.P(i), C2S_CreateRoom, { {"title", "clear test"} }, S2C_CreateRoomResult);
+			Check(IsOk(made), t.P(i).name + " create room");
+			return IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+		};
+	const auto expectLocked = [&](int host, const Ids& ids, const std::string& step)
+		{
+			t.Beat();
+			const nlohmann::json j = Request(t.P(host), C2S_StartRaid, none, S2C_StartRaidResult);
+			ExpectResult(t.P(host), j, static_cast<int>(StartRaidResult::RaidLocked), step + " start -> RaidLocked");
+			const int64_t left = j.is_discarded() ? 0 : j.value("resetInSec", int64_t{ 0 });
+			Check(!j.is_discarded() && j.value("characterIds", Ids{}) == ids && left > 0 && left <= kWeek, step + " locked ids and time to reset");
+		};
+	uint64_t matchId = 0;
+	// 시작해서 InGame까지. who는 접속 중인 멤버 (who[0]이 방장)
+	const auto play = [&](const std::vector<int>& who, const std::string& step)
+		{
+			t.SetRaid(DediState::Idle);
+			while (RecvQuiet(*t.raid, 100)) {}
+			ExpectResult(t.P(who[0]), Request(t.P(who[0]), C2S_StartRaid, none, S2C_StartRaidResult), 0, step + " start -> Ok");
+			const nlohmann::json alloc = t.Quiet(*t.raid, S2D_Allocate);
+			if (alloc.is_discarded())
+			{
+				Check(false, step + " Allocate");
+				return false;
+			}
+			matchId = alloc.value("matchId", uint64_t{ 0 });
+			SendNoReply(*t.raid, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			for (int i : who)
+			{
+				while (RecvQuiet(t.P(i), 100)) {} // 티켓이 든 TravelToRaid는 찍지 않는다
+			}
+			t.SetRaid(DediState::InGame);
+			drain(who);
+			return true;
+		};
+	const auto names = [](const nlohmann::json& cleared)
+		{
+			Ids ids;
+			if (!cleared.is_discarded() && cleared.contains("record"))
+			{
+				for (const auto& m : cleared["record"]["members"])
+				{
+					ids.push_back(m.value("characterId", uint64_t{ 0 }));
+				}
+			}
+			return ids;
+		};
+
+	if (afterRestart)
+	{
+		createRoom(B);
+		expectLocked(B, { t.cids[B] }, "R B (from DB)");
+		createRoom(D);
+		Check(play({ D }, "R D was not in any clear,"), "R D can play");
+		return;
+	}
+
+	// 1) A·B가 시작. 전멸·중단이 아니라 실패 결과면 잠기지 않는다
+	const uint64_t room = createRoom(A);
+	Check(IsOk(JoinApproved(t.P(B), t.P(A), room)), "1 B joins");
+	drain({ A, B });
+	if (!play({ A, B }, "1"))
+	{
+		return;
+	}
+	SendNoReply(*t.raid, D2S_Result, { {"matchId", matchId}, {"result", 1} });
+	drain({ A, B });
+
+	// 2) 다시 시작(안 잠김) → B가 끊긴 상태에서 클리어. 같이 시작했으므로 B도 기록된다
+	if (!play({ A, B }, "2 after fail"))
+	{
+		return;
+	}
+	t.P(B).socket.close();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	drain({ A });
+	SendNoReply(*t.raid, D2S_Result, { {"matchId", matchId}, {"result", 0} });
+	const nlohmann::json first = until(A, S2C_RaidCleared);
+	const Ids party = { t.cids[A], t.cids[B] };
+	Check(!first.is_discarded() && first.value("matchId", uint64_t{ 0 }) == matchId && first.contains("record"), "2 A gets RaidCleared with record");
+	const bool wasEmpty = !first.is_discarded() && first.value("firstClear", false);
+	if (wasEmpty)
+	{
+		Check(names(first) == party && first["record"].value("clearedAt", int64_t{ 0 }) > 0, "2 first clear of the server: A, B (B was offline)");
+	}
+	else
+	{
+		spdlog::warn("[clear] DB already has a first clear, skip the firstClear=true check");
+	}
+	SendNoReply(*t.raid, D2S_Result, { {"matchId", matchId}, {"result", 0} });
+	Check(until(A, S2C_RaidCleared).is_discarded(), "2 duplicate result is ignored");
+
+	// 3) A는 같은 주에 다시 못 간다
+	t.SetRaid(DediState::Idle);
+	drain({ A });
+	expectLocked(A, { t.cids[A] }, "3 A");
+
+	// 4) 끊겼던 B도 다시 접속하면 잠겨 있다. 매칭도 안 된다
+	{
+		asio::ip::tcp::resolver resolver(t.io);
+		t.P(B).socket = asio::ip::tcp::socket(t.io);
+		asio::connect(t.P(B).socket, resolver.resolve("127.0.0.1", "7777"));
+		Check(SetupPlayer(t.P(B), idPrefix + "B", pw)
+			&& IsOk(Request(t.P(B), C2S_SelectCharacter, { {"characterId", t.cids[B]} }, S2C_SelectCharacterResult)), "4 B logs in again");
+	}
+	// 비어 있던 자기 방 자리로 돌아온다. 방 갱신이 먼저 오므로 마을 결과까지 건너뛰며 읽는다
+	EnterTown(t.P(B));
+	while (auto pkt = RecvQuiet(*t.town, 2000))
+	{
+		if (pkt->first == static_cast<uint16_t>(S2D_ExpectPlayer))
+		{
+			break;
+		}
+	}
+	TownAck(*t.town, t.cids[B], true);
+	bool traveled = false;
+	while (auto pkt = RecvQuiet(t.P(B), 2000))
+	{
+		if (pkt->first == static_cast<uint16_t>(S2C_TravelToTown))
+		{
+			traveled = true;
+			break;
+		}
+	}
+	Check(traveled, "4 B in town");
+	SendNoReply(*t.town, D2S_PlayerJoined, { {"characterId", t.cids[B]} });
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	drain({ B });
+	ExpectResult(t.P(B), Request(t.P(B), C2S_LeaveRoom, none, S2C_LeaveRoomResult), 0, "4 B leaves its old room");
+	drain({ A });
+	const nlohmann::json match = Request(t.P(B), C2S_StartMatching, none, S2C_MatchingFailed);
+	ExpectResult(t.P(B), match, static_cast<int>(MatchingResult::RaidLocked), "4 matching -> RaidLocked");
+	Check(!match.is_discarded() && match.value("resetInSec", int64_t{ 0 }) > 0, "4 matching time to reset");
+
+	// 5) 잠긴 사람도 방에는 들어갈 수 있지만, 있으면 시작을 막고 누구인지 알려 준다
+	const uint64_t room2 = createRoom(C);
+	Check(IsOk(JoinApproved(t.P(B), t.P(C), room2)), "5 locked B can join a room");
+	drain({ B, C });
+	expectLocked(C, { t.cids[B] }, "5 C with locked B");
+	ExpectResult(t.P(B), Request(t.P(B), C2S_LeaveRoom, none, S2C_LeaveRoomResult), 0, "5 B leaves");
+	drain({ C });
+
+	// 6) 두 번째 클리어는 최초가 아니고, 기록은 첫 파티 그대로
+	if (!play({ C }, "6"))
+	{
+		return;
+	}
+	SendNoReply(*t.raid, D2S_Result, { {"matchId", matchId}, {"result", 0} });
+	const nlohmann::json second = until(C, S2C_RaidCleared);
+	Check(!second.is_discarded() && !second.value("firstClear", true) && names(second) == names(first), "6 second clear: firstClear false, record unchanged");
+	Check(until(A, S2C_RaidCleared).is_discarded(), "6 A does not get another party's clear");
+
+	spdlog::info("[clear] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -2685,6 +2878,8 @@ int main(int argc, char* argv[])
 	//         chat     <idPrefix> <password> (4-8: 계정 <prefix>A~D로 전체·파티·귓속말·도배 제한 검사. MatchServer 폴더에서 실행)
 	//         match    <idPrefix> <password> (4-10: 계정 <prefix>A~G로 자동 매칭 신청·취소·수락·거절·무응답·이탈·레이드 시작 검사. raid.minMembersToStart 1 필요. MatchServer 폴더에서 실행)
 	//         matchquick <idPrefix> <password> (4-10: 계정 <prefix>A~D로 빠른 매칭 전환 검사. 기본 설정이면 2분 넘게 걸림)
+	//         clear    <idPrefix> <password> (4-12: 계정 <prefix>A~D로 클리어 기록·주간 제한 검사. 클리어 기록이 DB에 남는다. MatchServer 폴더에서 실행)
+	//         clearcheck <idPrefix> <password> (4-12: clear 뒤 서버를 다시 켜고 같은 계정으로 실행)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -2845,6 +3040,17 @@ int main(int argc, char* argv[])
 			}
 			socket.close(); // chat은 플레이어 4 + 데디 연결을 따로 만든다
 			RunChat(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
+		else if (mode == "clear" || mode == "clearcheck")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> {} <idPrefix> <password>", mode);
+				return 1;
+			}
+			socket.close(); // 플레이어 + 데디 연결을 따로 만든다
+			RunClear(argv[3], argv[4], mode == "clearcheck");
 			return g_partyFail == 0 ? 0 : 1;
 		}
 		else if (mode == "match" || mode == "matchquick")

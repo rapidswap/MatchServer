@@ -8,7 +8,8 @@ namespace
 {
 	constexpr unsigned int kErDupEntry = 1062; // ER_DUP_ENTRY: UNIQUE 위반.
 
-	constexpr unsigned int kRequiredSchemaVersion = 4; // V004: character_positions.
+	constexpr unsigned int kRequiredSchemaVersion = 5; // V005: raid_clears.
+	constexpr uint8_t kRaidIdKamen = 1;			// raid_clears.raid_id
 
 	constexpr size_t kMaxPendingJobs = 256;		// DB 대기열 최대 요청 수.
 	constexpr size_t kMaxPendingPositions = 1024;	// 위치 저장을 기다리는 최대 캐릭터 수.
@@ -49,6 +50,13 @@ namespace
 
 	constexpr uint8_t kCharacterCount = 4;
 	constexpr int kMaxNameAttempts = 5;
+
+	// BIGINT(부호 있음) 바인딩 (유닉스 초)
+	void BindInt64(MYSQL_BIND& bind, int64_t& value)
+	{
+		bind.buffer_type = MYSQL_TYPE_LONGLONG;
+		bind.buffer = &value;
+	}
 
 	// TINYINT UNSIGNED 바인딩 (slot, class_id)
 	void BindUInt8(MYSQL_BIND& bind, uint8_t& value)
@@ -573,7 +581,9 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 		return AuthResult::ServerError;
 	}
 
-	constexpr std::string_view sql = "SELECT c.character_id, c.slot, c.class_id, c.name, c.level, p.x, p.y, p.z, p.yaw FROM characters c LEFT JOIN character_positions p ON p.character_id = c.character_id AND p.zone_id = 1 WHERE c.account_id = ? ORDER BY c.slot";
+	constexpr std::string_view sql = "SELECT c.character_id, c.slot, c.class_id, c.name, c.level, p.x, p.y, p.z, p.yaw, "
+		"(SELECT COALESCE(UNIX_TIMESTAMP(MAX(r.cleared_at)), 0) FROM raid_clear_members m JOIN raid_clears r ON r.clear_id = m.clear_id "
+		"WHERE m.character_id = c.character_id AND r.raid_id = 1) FROM characters c LEFT JOIN character_positions p ON p.character_id = c.character_id AND p.zone_id = 1 WHERE c.account_id = ? ORDER BY c.slot";
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
 		spdlog::error("[DB] character list prepare failed: {}", mysql_stmt_error(stmt.get()));
@@ -609,8 +619,9 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	float posZ = 0.0f;
 	float posYaw = 0.0f;
 	bool posNull = false;			// LEFT JOIN에서 위치 행이 없으면 true.
+	int64_t lastClearAt = 0;
 
-	MYSQL_BIND result[9] = {};
+	MYSQL_BIND result[10] = {};
 	BindUInt64(result[0], characterId);
 	BindUInt8(result[1], slot);
 	BindUInt8(result[2], classId);
@@ -620,6 +631,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	BindFloat(result[6], posY);
 	BindFloat(result[7], posZ);
 	BindFloat(result[8], posYaw);
+	BindInt64(result[9], lastClearAt);
 
 	if (mysql_stmt_bind_result(stmt.get(), result))
 	{
@@ -644,6 +656,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 		info.classId = classId;
 		info.name.assign(nameBuf, nameLen);
 		info.level = level;
+		info.lastClearAt = lastClearAt;
 
 		if (!posNull)
 		{
@@ -700,6 +713,146 @@ void MySqlAccountStore::DoSaveTownPosition(uint64_t characterId, TownPosition po
 
 	spdlog::info("[DB] town position saved characterId={} ({:.0f}, {:.0f}, {:.0f}) yaw={:.0f}",
 		characterId, pos.x, pos.y, pos.z, pos.yaw);
+}
+
+void MySqlAccountStore::SaveRaidClear(RaidClearRecord record, RaidClearCallback raidClearCallback)
+{
+	// 다시 만들 수 없는 기록이고 수가 적으므로 대기열 제한(TryReserveJob)으로 버리지 않는다.
+	asio::post(dbIo_, [this, record = std::move(record), raidClearCallback = std::move(raidClearCallback)]() mutable
+		{
+			RaidClearSaveResult result;
+			const uint64_t clearId = EnsureConnected() ? InsertRaidClear(record) : 0;
+			result.saved = clearId != 0;
+			if (!result.saved)
+			{
+				// 손으로 복구할 수 있게 누가 언제 깼는지 남긴다.
+				std::string ids;
+				for (const RaidClearMember& member : record.members)
+				{
+					ids += std::to_string(member.characterId) + " ";
+				}
+				spdlog::error("[DB] raid clear NOT saved: clearedAt={} characters={}", record.clearedAt, ids);
+			}
+
+			// 이 연결 하나만 기록을 넣으므로 방금 넣은 행이 가장 작은 번호면 최초다.
+			uint64_t firstClearId = 0;
+			if (result.saved && LoadFirstRaidClear(firstClearId, result.firstClear))
+			{
+				result.isFirst = firstClearId == clearId;
+			}
+			asio::post(logicIo_, [raidClearCallback = std::move(raidClearCallback), result = std::move(result)]() mutable
+				{
+					raidClearCallback(std::move(result));
+				});
+		});
+}
+
+uint64_t MySqlAccountStore::InsertRaidClear(const RaidClearRecord& record)
+{
+	Transaction transaction(conn_);
+	StmtPtr clearStmt(mysql_stmt_init(conn_));
+	StmtPtr memberStmt(mysql_stmt_init(conn_));
+	if (!clearStmt || !memberStmt || !transaction.Begin())
+	{
+		spdlog::error("[DB] raid clear begin failed: {}", mysql_error(conn_));
+		return 0;
+	}
+
+	constexpr std::string_view clearSql = "INSERT INTO raid_clears (raid_id, cleared_at) VALUES (?, FROM_UNIXTIME(?))";
+	uint8_t raidId = kRaidIdKamen;
+	int64_t clearedAt = record.clearedAt;
+	MYSQL_BIND clearParam[2] = {};
+	BindUInt8(clearParam[0], raidId);
+	BindInt64(clearParam[1], clearedAt);
+	if (mysql_stmt_prepare(clearStmt.get(), clearSql.data(), static_cast<unsigned long>(clearSql.size())) != 0
+		|| mysql_stmt_bind_param(clearStmt.get(), clearParam)
+		|| mysql_stmt_execute(clearStmt.get()) != 0)
+	{
+		spdlog::error("[DB] raid clear insert failed ({}): {}", mysql_stmt_errno(clearStmt.get()), mysql_stmt_error(clearStmt.get()));
+		return 0;
+	}
+	uint64_t clearId = mysql_stmt_insert_id(clearStmt.get());
+
+	constexpr std::string_view memberSql = "INSERT INTO raid_clear_members (clear_id, character_id, slot, class_id, name) VALUES (?, ?, ?, ?, ?)";
+	if (mysql_stmt_prepare(memberStmt.get(), memberSql.data(), static_cast<unsigned long>(memberSql.size())) != 0)
+	{
+		spdlog::error("[DB] raid clear member prepare failed: {}", mysql_stmt_error(memberStmt.get()));
+		return 0;
+	}
+	for (size_t i = 0; i < record.members.size(); ++i)
+	{
+		const RaidClearMember& member = record.members[i];
+		uint64_t characterId = member.characterId;
+		uint8_t slot = static_cast<uint8_t>(i);
+		uint8_t classId = member.classId;
+		MYSQL_BIND param[5] = {};
+		BindUInt64(param[0], clearId);
+		BindUInt64(param[1], characterId);
+		BindUInt8(param[2], slot);
+		BindUInt8(param[3], classId);
+		BindString(param[4], member.name);
+		if (mysql_stmt_bind_param(memberStmt.get(), param) || mysql_stmt_execute(memberStmt.get()) != 0)
+		{
+			spdlog::error("[DB] raid clear member insert failed ({}): {}", mysql_stmt_errno(memberStmt.get()), mysql_stmt_error(memberStmt.get()));
+			return 0;
+		}
+	}
+
+	if (!transaction.Commit())
+	{
+		spdlog::error("[DB] raid clear commit failed: {}", mysql_error(conn_));
+		return 0;
+	}
+	spdlog::info("[DB] raid clear saved clearId={} members={}", clearId, record.members.size());
+	return clearId;
+}
+
+bool MySqlAccountStore::LoadFirstRaidClear(uint64_t& outClearId, RaidClearRecord& out)
+{
+	StmtPtr stmt(mysql_stmt_init(conn_));
+	constexpr std::string_view sql =
+		"SELECT r.clear_id, UNIX_TIMESTAMP(r.cleared_at), m.character_id, m.class_id, m.name FROM raid_clears r "
+		"JOIN raid_clear_members m ON m.clear_id = r.clear_id "
+		"WHERE r.clear_id = (SELECT MIN(clear_id) FROM raid_clears WHERE raid_id = ?) ORDER BY m.slot";
+
+	uint8_t raidId = kRaidIdKamen;
+	MYSQL_BIND param[1] = {};
+	BindUInt8(param[0], raidId);
+
+	RaidClearMember member;
+	char nameBuf[32 * 4 + 1] = {};
+	unsigned long nameLen = 0;
+	MYSQL_BIND result[5] = {};
+	BindUInt64(result[0], outClearId);
+	BindInt64(result[1], out.clearedAt);
+	BindUInt64(result[2], member.characterId);
+	BindUInt8(result[3], member.classId);
+	BindOutString(result[4], nameBuf, sizeof(nameBuf), nameLen);
+
+	if (!stmt
+		|| mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0
+		|| mysql_stmt_bind_param(stmt.get(), param)
+		|| mysql_stmt_execute(stmt.get()) != 0
+		|| mysql_stmt_bind_result(stmt.get(), result)
+		|| mysql_stmt_store_result(stmt.get()) != 0)
+	{
+		spdlog::error("[DB] first raid clear query failed: {}", stmt ? mysql_stmt_error(stmt.get()) : mysql_error(conn_));
+		return false;
+	}
+
+	int fetch = 0;
+	while ((fetch = mysql_stmt_fetch(stmt.get())) == 0)
+	{
+		member.name.assign(nameBuf, nameLen);
+		out.members.push_back(member);
+	}
+	if (fetch != MYSQL_NO_DATA)
+	{
+		spdlog::error("[DB] first raid clear fetch failed ({}): {}", fetch, mysql_stmt_error(stmt.get()));
+		out.members.clear();
+		return false;
+	}
+	return !out.members.empty();
 }
 
 bool MySqlAccountStore::EnsureConnected()

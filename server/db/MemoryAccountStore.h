@@ -15,6 +15,8 @@ public:
 
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
 
+	virtual void SaveRaidClear(RaidClearRecord record, RaidClearCallback cb) override;
+
 private:
 
 	struct Account

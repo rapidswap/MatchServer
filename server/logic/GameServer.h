@@ -57,6 +57,11 @@ private:
 	// 클라에 알리는 것은 호출한 쪽이 한다.
 	StartRaidResult TryStartRaid(Room& room);
 
+	// 이번 주(수요일 06시 이후)에 이미 클리어한 캐릭터인가. 설정으로 껐으면 항상 false.
+	bool IsRaidLocked(const CharacterInfo& character) const;
+	// 클리어 기록: 같이 시작한 사람 모두를 잠그고 DB에 저장한다. 저장이 끝나면 레이드 안의 사람에게 S2C_RaidCleared.
+	void RecordRaidClear(const Room& room);
+
 	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleStartMatching(const std::shared_ptr<ISession>& session);
@@ -208,6 +213,9 @@ private:
 	SessionManager sessions_;
 
 	RoomManager rooms_;
+
+	// 서버가 켜진 뒤의 클리어 시각 (characterId -> 유닉스 초). DB 저장이 늦거나 실패해도, 접속이 끊긴 사람도 바로 잠기게.
+	std::unordered_map<uint64_t, int64_t> clearedAt_;
 
 	uint64_t nextMatchId_ = 1;	// 레이드 시작마다 발급 (1차-b)
 

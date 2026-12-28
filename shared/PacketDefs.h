@@ -59,11 +59,14 @@ enum class PacketId : uint16_t
 	// 레이드 시작 (방장만).
 	C2S_StartRaid				= 50, // 본문 없음
 	S2C_StartRaidResult			= 51, // {"result":0}  방장에게만. Ok는 "시작 처리를 시작했다" (이후 실패는 StartCancelled)
+									  // RaidLocked면 {"result":24,"characterIds":[21],"resetInSec":3600}: 이번 주에 이미 깬 멤버, 초기화까지 남은 초
 
 	// 52 ~ 54: 준비 확인 (2차)
 	S2C_StartCancelled			= 55, // {"reason":1}  방 멤버 전원 (CancelReason)
 	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
 	// 57: S2C_RaidEnded (3차)
+	S2C_RaidCleared				= 58, // {"matchId":1,"firstClear":true,"record":{"clearedAt":1797973200,"members":[{"characterId":21,"name":"...","classId":1}]}}
+									  // 클리어를 DB에 저장한 뒤, 그 레이드 안에 있는 사람에게. firstClear: 이번이 전 서버 최초. record: 최초 클리어 기록 (저장 실패면 없음)
 
 	S2C_TravelToTown			= 60, // {"address":"ip:port","ticket":"...")
 	S2C_TownEnterFailed			= 61, // {"reason":1} -> 1 NoServer, 2 ServerFailed, 3 TimeOut
@@ -86,7 +89,7 @@ enum class PacketId : uint16_t
 
 	// 자동 매칭 (혼자만). 대기열·수락 확인은 서버가 관리한다.
 	C2S_StartMatching			= 90, // 본문 없음. 마을 안, 방 없음일 때만
-	S2C_MatchingFailed			= 91, // {"result":1}  신청·취소·수락이 거절됐을 때만 (MatchingResult)
+	S2C_MatchingFailed			= 91, // {"result":1}  신청·취소·수락이 거절됐을 때만 (MatchingResult). RaidLocked면 "resetInSec"도
 	C2S_CancelMatching			= 92, // 본문 없음. 대기 중일 때만 (수락 창에서는 95로 거절)
 	S2C_MatchingState			= 93, // {"state":1,"mode":0,"waitedSec":12,"reason":0}  내 매칭 상태가 바뀔 때. mode·waitedSec은 Queued만. 수락 창(ReadyCheck)은 94가 대신한다
 	S2C_MatchFound				= 94, // {"checkId":1,"acceptSec":20,"total":4}  수락 창을 띄운다
@@ -172,6 +175,7 @@ enum class MatchingResult : uint8_t
 {
 	InvalidRequest			= 1, // 마을 밖, 방에 있음, 이미 매칭 중, 취소할 매칭이 없음.
 	CheckExpired			= 2, // 이미 끝난 수락 확인에 답함.
+	RaidLocked				= 3, // 이번 주에 이미 클리어함.
 };
 
 // S2C_MatchingState가 온 이유.
@@ -213,6 +217,7 @@ enum class StartRaidResult : uint8_t
 	NotEnoughMembers		= 21, // 인원 < minMembersToStart.
 	AlreadyStarting			= 22, // 방이 Waiting이 아님.
 	NoServerAvailable		= 23, // 빈 데디 없음.
+	RaidLocked				= 24, // 이번 주에 이미 클리어한 멤버가 있음 (수요일 06시 초기화).
 };
 
 enum class CancelReason : uint8_t

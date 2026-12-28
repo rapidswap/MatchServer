@@ -2,6 +2,7 @@
 #include "net/ISession.h"
 #include "logic/IAccountStore.h"
 #include "logic/World.h"
+#include "logic/WeeklyReset.h"
 
 #include <algorithm>
 #include <string>
@@ -88,6 +89,12 @@ namespace
 	bool CanUseRoom(const PlayerSession& playerSession)
 	{
 		return playerSession.state == LoginState::InWorld && playerSession.character.characterId != 0;
+	}
+
+	// 달력 시각 (유닉스 초). 주간 초기화처럼 서버를 껐다 켜도 이어져야 하는 시각에만 쓴다.
+	int64_t UnixNow()
+	{
+		return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 	}
 
 	RoomMember MakeMember(const PlayerSession& playerSession)
@@ -1342,6 +1349,57 @@ void GameServer::HandleLeaveRoom(const std::shared_ptr<ISession>& session)
 	SendJson(*session, PacketId::S2C_LeaveRoomResult, { {"result",RoomResult::Ok} });
 }
 
+bool GameServer::IsRaidLocked(const CharacterInfo& character) const
+{
+	if (!gameConfig_.weeklyLock)
+	{
+		return false;
+	}
+	const auto it = clearedAt_.find(character.characterId);
+	const int64_t clearedAt = std::max(character.lastClearAt, it != clearedAt_.end() ? it->second : int64_t{ 0 });
+	return clearedAt >= LastWeeklyReset(UnixNow());
+}
+
+void GameServer::RecordRaidClear(const Room& room)
+{
+	RaidClearRecord record;
+	record.clearedAt = UnixNow();
+	record.members = room.starters;
+
+	const int64_t weekStart = LastWeeklyReset(record.clearedAt);
+	std::erase_if(clearedAt_, [weekStart](const auto& entry) { return entry.second < weekStart; }); // 지난주 기록은 더 볼 일이 없다.
+	for (const RaidClearMember& member : record.members)
+	{
+		clearedAt_[member.characterId] = record.clearedAt;
+	}
+
+	store_.SaveRaidClear(std::move(record), [this, matchId = room.matchId, roomId = room.roomId](RaidClearSaveResult result)
+		{
+			spdlog::info("[Raid] room {} matchId={} clear saved={} firstClear={}", roomId, matchId, result.saved, result.isFirst);
+
+			nlohmann::json body = { {"matchId", matchId}, {"firstClear", result.isFirst} };
+			if (!result.firstClear.members.empty())
+			{
+				nlohmann::json members = nlohmann::json::array();
+				for (const RaidClearMember& member : result.firstClear.members)
+				{
+					members.push_back({ {"characterId", member.characterId}, {"name", member.name}, {"classId", member.classId} });
+				}
+				body["record"] = { {"clearedAt", result.firstClear.clearedAt}, {"members", std::move(members)} };
+			}
+
+			// 방을 나갔어도 그 레이드 안에 있으면 받는다. 마을이나 다른 레이드로 간 사람에게는 보내지 않는다.
+			sessions_.ForEach([&](PlayerSession& playerSession)
+				{
+					if (!playerSession.disconnecting && playerSession.raidMatchId == matchId
+						&& (playerSession.location == PlayerLocation::InRaid || playerSession.location == PlayerLocation::RaidRejoinPending))
+					{
+						SendJson(*playerSession.session, PacketId::S2C_RaidCleared, body);
+					}
+				});
+		});
+}
+
 void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
@@ -1378,6 +1436,24 @@ void GameServer::HandleStartRaid(const std::shared_ptr<ISession>& session)
 	if (connectedMembers < gameConfig_.minMembersToStart)
 	{
 		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::NotEnoughMembers} });
+		return;
+	}
+
+	// 이번 주에 깬 멤버가 있으면 누구 때문인지 알려 주고 시작하지 않는다. 오프라인 자리는 안 가므로 보지 않는다.
+	std::vector<uint64_t> locked;
+	for (const RoomMember& member : room->members)
+	{
+		const PlayerSession* memberSession = sessions_.Find(member.sessionId);
+		if (memberSession && IsRaidLocked(memberSession->character))
+		{
+			locked.push_back(member.characterId);
+		}
+	}
+	if (!locked.empty())
+	{
+		spdlog::info("[Raid] room {} start rejected: {} member(s) already cleared this week", room->roomId, locked.size());
+		SendJson(*session, PacketId::S2C_StartRaidResult, { {"result",StartRaidResult::RaidLocked},
+			{"characterIds", locked}, {"resetInSec", SecondsToNextReset(UnixNow())} });
 		return;
 	}
 
@@ -1578,6 +1654,11 @@ void GameServer::HandleStartMatching(const std::shared_ptr<ISession>& session)
 		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::InvalidRequest} });
 		return;
 	}
+	if (IsRaidLocked(playerSession->character))
+	{
+		SendJson(*session, PacketId::S2C_MatchingFailed, { {"result", MatchingResult::RaidLocked}, {"resetInSec", SecondsToNextReset(UnixNow())} });
+		return;
+	}
 
 	RemoveJoinRequests(session->Id()); // 매칭 중에 방장이 수락해서 방에 들어가는 일이 없게.
 
@@ -1753,12 +1834,12 @@ void GameServer::ReturnToQueue(const std::vector<MatchEntry>& members, const std
 
 void GameServer::StartMatchedRaid(const MatchCheck& check)
 {
-	// 수락한 뒤 끊기는 중인 사람이 있으면 시작하지 않는다.
+	// 수락한 뒤 끊기는 중이거나, 먼저 나온 레이드를 남은 파티가 그사이 깨서 잠긴 사람이 있으면 시작하지 않는다.
 	std::vector<uint64_t> missing;
 	for (const MatchEntry& entry : check.members)
 	{
 		const PlayerSession* playerSession = sessions_.Find(entry.sessionId);
-		if (!playerSession || playerSession->disconnecting)
+		if (!playerSession || playerSession->disconnecting || IsRaidLocked(playerSession->character))
 		{
 			missing.push_back(entry.sessionId);
 		}
@@ -2279,6 +2360,7 @@ void GameServer::HandleDediResult(const std::shared_ptr<ISession>& session, Play
 		return;
 	}
 
+	constexpr uint64_t kResultCleared = 0;
 	constexpr uint64_t kResultAborted = 2;
 	Room* room = (dedi->roomId != 0) ? rooms_.Find(dedi->roomId) : nullptr;
 	const bool linked = room && room->dediSessionId == dedi->sessionId && room->matchId == matchId;
@@ -2300,6 +2382,10 @@ void GameServer::HandleDediResult(const std::shared_ptr<ISession>& session, Play
 
 	// 방 상태만 Waiting으로 돌려 파티를 유지한다. 데디 state는 InGame 유지 (전원 퇴장 시 Idle 보고로 자동 종료).
 	spdlog::info("[Raid] room {} matchId={} result={} -> room waiting (party kept)", room->roomId, matchId, result);
+	if (result == kResultCleared)
+	{
+		RecordRaidClear(*room); // ResetStart가 matchId와 starters를 지우기 전에.
+	}
 	ResetStart(*room);
 	BroadcastRoom(*room, PacketId::S2C_RoomUpdate, { {"room",RoomToJson(*room)} });
 
@@ -3108,12 +3194,14 @@ void GameServer::BeginStart(Room& room, DediInfo& dedi)
 	room.startedAt = std::chrono::steady_clock::now();
 	room.acked = false;
 	room.tickets.clear();
+	room.starters.clear();
 	
 	for (const RoomMember& member : room.members)
 	{
 		if (member.sessionId != 0) // 오프라인 자리는 티켓 없음 (데디가 기다리지 않게).
 		{
 			room.tickets[member.characterId] = MakeTicket();
+			room.starters.push_back({ member.characterId, member.classId, member.name });
 		}
 	}
 
@@ -3162,6 +3250,7 @@ void GameServer::ResetStart(Room& room)
 	room.acked = false;
 	room.inCombat = false;
 	room.tickets.clear();
+	room.starters.clear();
 }
 
 void GameServer::CancelStart(Room& room, CancelReason reason, bool notifyDedi)

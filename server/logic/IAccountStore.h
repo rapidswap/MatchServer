@@ -29,6 +29,29 @@ struct CharacterInfo
 	std::string name;					 // UTF-8
 	uint16_t level = 1;			
 	std::optional<TownPosition> townPos; // 없으면 저장 위치 없음.
+	int64_t lastClearAt = 0;			 // 마지막 레이드 클리어 시각 (유닉스 초). 0이면 없음.
+};
+
+// 클리어한 캐릭터. 이름과 클래스는 그때 값.
+struct RaidClearMember
+{
+	uint64_t characterId = 0;
+	uint8_t classId = 0;
+	std::string name;
+};
+
+// 파티 한 번의 클리어.
+struct RaidClearRecord
+{
+	int64_t clearedAt = 0; // 유닉스 초.
+	std::vector<RaidClearMember> members;
+};
+
+struct RaidClearSaveResult
+{
+	bool saved = false;
+	bool isFirst = false;		 // 이번 클리어가 전 서버 최초.
+	RaidClearRecord firstClear;	 // 전 서버 최초 기록. 못 읽었으면 members가 비어 있다.
 };
 
 class IAccountStore
@@ -37,6 +60,7 @@ public:
 	using RegisterCallback = std::function<void(AuthResult)>;
 	using LoginCallback = std::function<void(AuthResult, AccountInfo)>;
 	using CharacterListCallback = std::function<void(AuthResult, std::vector<CharacterInfo>)>;
+	using RaidClearCallback = std::function<void(RaidClearSaveResult)>;
 
 	virtual ~IAccountStore() = default;
 
@@ -49,4 +73,7 @@ public:
 
 	// 결과를 돌려주지 않는다. 실패하면 DB 스레드에서 에러 로그만 남고 이전 위치가 유지된다.
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) = 0;
+
+	// 클리어를 저장하고 전 서버 최초 기록을 돌려준다.
+	virtual void SaveRaidClear(RaidClearRecord record, RaidClearCallback cb) = 0;
 };
