@@ -1,4 +1,7 @@
 #include <asio.hpp>
+#include <atomic>
+#include <functional>
+#include <optional>
 #include <thread>
 #include <csignal>
 #include "net/Listener.h"
@@ -63,15 +66,42 @@ int main()
 		return 1;
 	}
 
+	std::atomic<bool> workerFailed = false;
+
 	try
 	{
 		asio::io_context io;
 		asio::io_context logicIo;
 		auto logicGuard = asio::make_work_guard(logicIo);
 
+		// 포트는 맨 나중에 열지만(emplace), 아래 종료 처리가 참조하므로 먼저 선언한다.
+		std::optional<Listener> listener;
+
+		// 공용 종료 처리. 어느 스레드에서 불러도 되고 여러 번 불려도 된다.
+		// io를 바로 멈추면 strand에 넣은 닫기 작업이 버려지므로, listener를 닫은 뒤에 멈춘다.
+		const auto requestShutdown = [&io, &logicIo, &listener]
+			{
+				logicIo.stop();
+				if (listener)
+				{
+					listener->Stop([&io] { io.stop(); });
+				}
+				else
+				{
+					io.stop();
+				}
+			};
+
+		// 작업 스레드가 예외로 멈추면 접속만 받고 처리는 못 하는 서버가 될 수 있다. 모두 멈춰 main이 정리하고 끝나게 한다.
+		const auto onWorkerError = [&workerFailed, &requestShutdown]
+			{
+				workerFailed = true;
+				requestShutdown();
+			};
+
 		// logicIo를 참조하므로 logicIo 보다 뒤에서 선언->logicIo보다 먼저 파괴 된다.
 		MySqlAccountStore accountStore(*dbConfig, logicIo);
-		if (!accountStore.Start())
+		if (!accountStore.Start(onWorkerError))
 		{
 			return 1;
 		}
@@ -97,21 +127,18 @@ int main()
 			};
 		scheduleTick();
 
-		Listener listener(io, logicIo, gameServer, 7777);   // 포트가 이미 사용 중이면 여기서 예외
+		listener.emplace(io, logicIo, gameServer, uint16_t{ 7777 });   // 포트가 이미 사용 중이면 여기서 예외
 
-		listener.Start();
+		listener->Start();
 
 		asio::signal_set signals(io, SIGINT, SIGTERM);
 		signals.async_wait([&](std::error_code, int)
 			{
 				spdlog::info("shutting down...");
-				listener.Stop();
-				logicGuard.reset();
-				logicIo.stop();
-				io.stop();
+				requestShutdown();
 			});
 
-		std::jthread logicThread([&logicIo]
+		std::jthread logicThread([&logicIo, &onWorkerError]
 			{
 				try
 				{
@@ -120,6 +147,7 @@ int main()
 				catch (const std::exception& e)
 				{
 					spdlog::critical("logic thread error: {}", e.what());
+					onWorkerError();
 				}
 			});
 
@@ -130,14 +158,20 @@ int main()
 
 		for (size_t i = 0; i < threadCount;++i)
 		{
-			threads.emplace_back([&io] {
-				try
+			threads.emplace_back([&io, &onWorkerError] {
+				// 예외 뒤에도 run()으로 돌아간다. 닫기 작업을 실행할 IO 스레드가 남아 있어야 종료가 끝난다 (io.stop()이 루프를 끝낸다).
+				while (true)
 				{
-					io.run();
-				}
-				catch (const std::exception& e)
-				{
-					spdlog::critical("io thread error: {}", e.what());
+					try
+					{
+						io.run();
+						return;
+					}
+					catch (const std::exception& e)
+					{
+						spdlog::critical("io thread error: {}", e.what());
+						onWorkerError();
+					}
 				}
 				});
 		}
@@ -148,5 +182,5 @@ int main()
 		return 1;
 	}
 	mysql_library_end();
-	return 0;
+	return workerFailed ? 1 : 0;
 }

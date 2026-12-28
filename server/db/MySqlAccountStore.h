@@ -1,7 +1,11 @@
 #pragma once
 #include <asio.hpp>
+#include <atomic>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <random>
+#include <unordered_map>
 #include "logic/IAccountStore.h"
 #include "db/DbConfig.h"
 
@@ -20,7 +24,8 @@ public:
 	MySqlAccountStore& operator=(const MySqlAccountStore&) = delete;
 
 	// DB에 접속하고 DB 스레드를 띄운다. false면 서버를 띄우면 안된다.
-	bool Start();
+	// onThreadError: DB 스레드가 예외로 멈추면 그 스레드에서 한 번 호출한다 (서버 종료용).
+	bool Start(std::function<void()> onThreadError);
 	// 남은 작업을 다 처리하고 스레드 종료 -> 연겨 닫기. 여러 번 불려도 된다.
 	void Stop();
 
@@ -32,6 +37,8 @@ public:
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
 
 private:
+	// 요청을 DB 대기열에 넣을 자리를 잡는다. 가득 찼으면 false (호출한 쪽이 ServerError로 응답). 로직 스레드에서만 호출.
+	bool TryReserveJob();
 	bool Connect();
 
 	// DB 스레드에서만 호출. 연결이 끊겼으면 다시 연결한다. 실패하면 false.
@@ -66,6 +73,10 @@ private:
 	asio::io_context& logicIo_;
 	asio::io_context dbIo_;
 	asio::executor_work_guard<asio::io_context::executor_type> dbGuard_;
+	std::atomic<size_t> pendingJobs_ = 0; // DB 스레드가 아직 시작하지 않은 요청 수 (위치 저장은 pendingPositions_로 따로 제한).
+
+	std::mutex positionMutex_;
+	std::unordered_map<uint64_t, TownPosition> pendingPositions_; // characterId -> 저장을 기다리는 최신 위치. positionMutex_로 보호.
 
 	MYSQL* conn_ = nullptr; // DB 스레드 전용 (Start 전/ Stop 후에만 메인 스레드가 안정)
 

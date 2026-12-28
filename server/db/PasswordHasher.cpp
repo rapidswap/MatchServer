@@ -1,6 +1,11 @@
 #include "PasswordHasher.h"
 #include <sodium.h>
 
+namespace
+{
+	std::string g_dummyHash; // InitPasswordHasher에서 한 번 쓰고, 그 뒤로는 읽기만 한다.
+}
+
 bool InitPasswordHasher()
 {
 	// 0: 성공, 1: 이미 초기화 됨(성공), -1: 실패.
@@ -9,6 +14,14 @@ bool InitPasswordHasher()
 		spdlog::critical("[Hasher] sodium_init failed");
 		return false;
 	}
+
+	// 실제 계정과 같은 파라미터여야 검증 시간이 같다.
+	const std::optional<std::string> dummyHash = HashPassword("dummy");
+	if (!dummyHash)
+	{
+		return false;
+	}
+	g_dummyHash = *dummyHash;
 	return true;
 }
 
@@ -29,4 +42,9 @@ std::optional<std::string> HashPassword(const std::string& password)
 bool VerifyPassword(const std::string& hash, const std::string& password)
 {
 	return crypto_pwhash_str_verify(hash.c_str(), password.c_str(), password.size()) == 0;
+}
+
+void VerifyDummyPassword(const std::string& password)
+{
+	VerifyPassword(g_dummyHash, password); // 결과는 쓰지 않는다.
 }

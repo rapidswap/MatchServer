@@ -49,6 +49,8 @@ private:
 	void HandleCancelJoinRequest(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
 	void HandleStartRaid(const std::shared_ptr<ISession>& session);
+	// 새 레이드를 맡길 수 있는 연결인가 (끊기는 중이 아닌가).
+	bool IsDediUsable(const DediInfo& dedi);
 	// 쓸 수 있는 빈 레이드 데디. 없으면 nullptr. 끊기는 중인 데디는 고르지 않는다.
 	DediInfo* FindIdleRaidDedi();
 	// 레이드 서버를 구해 방을 Starting으로 바꾼다. 방장 시작과 매칭 시작에서 공용. Ok가 아니면 방은 그대로다.
@@ -89,7 +91,7 @@ private:
 	// 방의 입장 신청을 전부 거절한다 (꽉 참, 레이드 시작, 방 사라짐).
 	void RejectAllJoinRequests(Room& room, RoomResult reason);
 	// 레이드 중(InRaid) 끊기면 방에서 빼지 않고 자리를 남긴다. 남겼으면 true, 아니면 false (호출한 쪽이 LeaveRoom).
-	// 남겼으면 레이드 데디에 S2D_Kick(reason)을 보내 게임 연결도 끊는다 (다시 켜면 재입장).
+	// 방을 먼저 나간 사람(자리 없음)도 레이드 데디에 S2D_Kick(reason)을 보내 게임 연결을 끊고, 빈 레이드면 끝낸다.
 	bool KeepRaidMemberOnDisconnect(PlayerSession& playerSession, KickReason reason);
 	// 레이드 중인 레이드 데디인가 (MatchServer 연결만 잃고 재접속을 기다리는 데디 포함).
 	bool IsRaidDediInGame(uint64_t dediSessionId);
@@ -99,6 +101,8 @@ private:
 	// 이 레이드 데디가 끝났다(Idle, 끊김): 그 데디를 가리키는 오프라인 자리의 레이드 링크만 지운다. 자리는 다시 들어올 때까지 남는다.
 	// 접속자가 한 명도 없는 방은 지운다.
 	void RemoveDisconnectedMembers(uint64_t dediSessionId);
+	// 이 캐릭터의 오프라인 자리가 남아 있는가. 있으면 마을 입장(TryRejoinRaid)으로 되찾기 전에는 다른 방에 들어갈 수 없다.
+	bool HasOfflineSeat(uint64_t characterId);
 	// 이 캐릭터의 오프라인 자리가 있으면 되찾는다(방 소속 복구). 그 자리의 레이드가 진행 중(InGame)이면 재입장을 시작하고 true,
 	// 아니면 false (호출한 쪽이 마을로, 파티에 포함된 채로). 자리가 없어도 false.
 	bool TryRejoinRaid(PlayerSession& playerSession);
@@ -110,8 +114,8 @@ private:
 	void FailRaidRejoin(PlayerSession& playerSession, bool sendToTown = true);
 	// 레이드 데디의 D2S_PlayerJoined (재입장한 플레이어 도착). 받아야 InRaid가 된다.
 	void HandleRaidPlayerJoined(DediInfo& dedi, const nlohmann::json& req);
-	// 이 레이드 데디 안에 접속한 사람(InRaid, 재입장 중)이 없으면 S2D_Cancel{matchId}를 보내 바로 끝낸다. 오프라인 자리는 세지 않는다.
-	// exceptSessionId: 지금 끊기는 세션 (아직 InRaid로 남아 있어 빼고 센다). matchId는 방이 아니라 세션에서 받는다 (클리어 뒤 방은 matchId 0).
+	// 이 레이드 데디 안에 접속한 사람(InRaid, 재입장 중, 마을로 가는 중)이 없으면 S2D_Cancel{matchId}를 보내 바로 끝낸다. 오프라인 자리는 세지 않는다.
+	// exceptSessionId: 빼고 셀 세션 (지금 끊기거나 재입장에 실패한 세션). matchId는 방이 아니라 세션에서 받는다 (클리어 뒤 방은 matchId 0).
 	void EndRaidIfEmpty(uint64_t raidDediSessionId, uint64_t raidMatchId, uint64_t exceptSessionId = 0);
 	// 방 멤버 전원에게 보낸다. exceptSessionId는 빼고 (0이면 모두).
 	void BroadcastRoom(const Room& room, PacketId packetId, const nlohmann::json& json, uint64_t exceptSessionId = 0);
@@ -138,7 +142,10 @@ private:
 	DediInfo* FindTownDedi(const std::shared_ptr<ISession>& session, PlayerSession& playerSession);
 	// 마을 데디가 끊김. 그 데디로 가던/있던 플레이어 정리.
 	void ReleaseTownPlayers(uint64_t dediSessionId);
+	// 데디에 S2D_Kick을 보낸다. 데디 연결이 없거나 끊기는 중이면 아무것도 안 한다.
+	void SendKick(uint64_t dediSessionId, uint64_t characterId, KickReason reason);
 	// 마을로 가는 중이거나 마을 안이면 그 마을 데디에 S2D_Kick을 보내고 위치를 비운다 (중복 로그인, TCP 끊김).
+	// 레이드에서 마을로 가던 중이면 레이드 데디에서도 내보낸다. 이미 나가기로 했으므로 오프라인 자리는 남기지 않는다.
 	void KickFromTown(PlayerSession& playerSession, KickReason reason);
 
 private:
@@ -172,18 +179,20 @@ private:
 	std::unordered_map<uint64_t, MatchCheck> matchChecks_; // checkId -> 수락 대기 중인 매칭.
 	uint64_t nextMatchCheckId_ = 1;
 
-	// 레이드 중(InGame)에 MatchServer 연결이 끊긴 레이드 데디. 같은 instanceId로 다시 등록하면 방·멤버 링크를 새 세션으로 옮긴다.
+	// MatchServer 연결이 끊긴 레이드 데디. 레이드 중(InGame)이면 lostRaidDedis_에 두고 기다린다.
+	// 같은 instanceId로 다시 등록하면 방·멤버 링크를 새 세션으로 옮긴다.
 	struct LostRaidDedi
 	{
 		uint64_t sessionId = 0;		// 끊긴 세션 (방, 플레이어가 아직 이 값을 가리킨다).
 		uint64_t roomId = 0;
-		uint16_t port = 0;
+		uint64_t launchId = 0;
+		DediState state = DediState::InGame;
 		std::chrono::steady_clock::time_point lostAt;
 	};
 
 	// 다시 등록한 레이드 데디에 끊기기 전 링크(방, 플레이어, 끊긴 멤버)를 옮긴다.
 	void RebindRaidDedi(DediInfo& dedi, const LostRaidDedi& lost);
-	// 유예 시간 안에 돌아오지 않은 레이드 데디 정리 (예전 끊김 처리와 같다: 방 Waiting, 끊긴 멤버 삭제, 실행기 프로세스 종료).
+	// 돌아오지 않은(유예 시간 초과, 프로세스 종료) 레이드 데디 정리 (예전 끊김 처리와 같다: 방 Waiting, 끊긴 멤버 삭제, 실행기 프로세스 종료).
 	void ReleaseLostRaidDedi(const LostRaidDedi& lost);
 
 	std::unordered_map<std::string, LostRaidDedi> lostRaidDedis_; // instanceId -> 끊긴 레이드 데디.

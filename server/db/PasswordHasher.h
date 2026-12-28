@@ -14,3 +14,6 @@ std::optional<std::string> HashPassword(const std::string& password);
 
 // hash: DB에 저장된 문자열. 비밀번호가 맞으면 true;
 bool VerifyPassword(const std::string& hash, const std::string& password);
+
+// 없는 ID로 로그인할 때 부른다. 비밀번호가 틀린 경우와 같은 시간이 걸리게 해서, 응답 시간으로 ID 존재 여부를 알 수 없게 한다.
+void VerifyDummyPassword(const std::string& password);

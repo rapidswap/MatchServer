@@ -22,6 +22,7 @@ struct DediInfo
 	uint64_t roomId = 0;									// 할당된 방 (Room.dediSessionId와 짝). 0이면 비어 있음.
 	DediRole role = DediRole::Raid;
 	uint16_t worldId = 0;	// 0 = 모든 월드 공용. town 데디만 0이 아닐 수 있다 (DESIGN 4-3).
+	uint64_t launchId = 0;	// 실행기(DediLauncher)가 띄운 프로세스 번호. 0이면 수동 실행 데디.
 };
 
 class DediManager
@@ -39,12 +40,27 @@ public:
 	{
 		for (auto& [id, dedi] : dedis_)
 		{
-			if (dedi.role == DediRole::Raid && dedi.state == DediState::Idle && dedi.roomId == 0 && usable(dedi))
+			if (IsIdleRaid(dedi) && usable(dedi))
 			{
 				return &dedi;
 			}
 		}
 		return nullptr;
+	}
+
+	// FindIdle로 고를 수 있는 데디 수.
+	template<typename F>
+	size_t CountIdle(F&& usable) const
+	{
+		size_t count = 0;
+		for (const auto& [id, dedi] : dedis_)
+		{
+			if (IsIdleRaid(dedi) && usable(dedi))
+			{
+				++count;
+			}
+		}
+		return count;
 	}
 
 	// 입장시킬 마을 데디 (role=Town, 공용(0) 또는 같은 월드, usable(dedi)가 true, players 최소), 없으면 nullptr
@@ -85,6 +101,11 @@ public:
 	}
 
 private:
+	static bool IsIdleRaid(const DediInfo& dedi)
+	{
+		return dedi.role == DediRole::Raid && dedi.state == DediState::Idle && dedi.roomId == 0;
+	}
+
 	std::unordered_map<uint64_t, DediInfo> dedis_;
 	uint64_t nextServerId_ = 1;
 };

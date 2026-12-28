@@ -6,14 +6,14 @@
 using tcp = asio::ip::tcp;
 
 Listener::Listener(asio::io_context& io, asio::io_context& logicIo, INetworkHandler& handler, uint16_t port)
-	:io_(io), logicIo_(logicIo),handler_(handler), acceptor_(io, tcp::endpoint(tcp::v4(), port), false)
+	:io_(io), logicIo_(logicIo),handler_(handler), strand_(asio::make_strand(io)), acceptor_(strand_, tcp::endpoint(tcp::v4(), port), false)
 {
 }
 
 void Listener::Start()
 {
     spdlog::info("listening on port {}", acceptor_.local_endpoint().port());
-    DoAccept();   // accept를 "걸어 두기만" 하고 바로 반환. 실제 대기는 main의 io.run()
+    asio::post(strand_, [this] { DoAccept(); });   // accept를 "걸어 두기만" 하고 바로 반환. 실제 대기는 main의 io.run()
 }
 
 void Listener::DoAccept()
@@ -22,9 +22,9 @@ void Listener::DoAccept()
         asio::make_strand(io_),
         [this](std::error_code ec, tcp::socket socket)
         {
-            if (ec == asio::error::operation_aborted)
+            if (ec == asio::error::operation_aborted || !acceptor_.is_open())
             {
-                return;
+                return; // Stop됨. 닫히기 직전에 성공한 accept도 여기서 버린다.
             }
             if (!ec)
             {
@@ -34,9 +34,12 @@ void Listener::DoAccept()
         });
 }
 
-void Listener::Stop()
+void Listener::Stop(std::function<void()> onClosed)
 {
-    std::error_code ignore;
-
-    acceptor_.close(ignore);
+    asio::dispatch(strand_, [this, onClosed = std::move(onClosed)]
+        {
+            std::error_code ignore;
+            acceptor_.close(ignore);
+            onClosed();
+        });
 }

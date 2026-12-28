@@ -42,7 +42,7 @@ struct Room
 	RoomState state = RoomState::Waiting;
 	uint64_t matchId = 0;								// 0이면 진행 중인 시작 없음.
 	uint64_t dediSessionId = 0;							// 할당한 데디 (DediInfo.roomId와 짝).
-	uint16_t launchingPort = 0;							// 부팅 대기 중인 레이드 데디 포트 (dediSessionId == 0 일때).
+	uint64_t launchId = 0;								// 실행기가 띄운 레이드 데디 번호. dediSessionId == 0이면 부팅 대기 중. 0이면 수동 실행 데디.
 
 	std::chrono::steady_clock::time_point startedAt;	// Ack 5초·도착 70초 기준
 	bool acked = false;

@@ -10,6 +10,10 @@ namespace
 
 	constexpr unsigned int kRequiredSchemaVersion = 4; // V004: character_positions.
 
+	constexpr size_t kMaxPendingJobs = 256;		// DB 대기열 최대 요청 수.
+	constexpr size_t kMaxPendingPositions = 1024;	// 위치 저장을 기다리는 최대 캐릭터 수.
+	constexpr unsigned int kDbTimeoutSec = 5;	// 접속·읽기·쓰기 제한. 없으면 멈춘 DB가 DB 스레드를 끝없이 붙잡는다.
+
 	// mysql_stmt_close를 자동으로, 중간 return이 많아서 RAII로 닫는다.
 	struct StmtDeleter
 	{
@@ -122,7 +126,7 @@ MySqlAccountStore::~MySqlAccountStore()
 	Stop();
 }
 
-bool MySqlAccountStore::Start()
+bool MySqlAccountStore::Start(std::function<void()> onThreadError)
 {
 	// 스레드를 띄우기 전에 메인 스레드에서 접속한다. 실패를 바로 알 수 있고,
 	// 스레드가 생성되는 시점에서 conn_이 DB 스레드로 넘어간다 (그 뒤로 메인은 안 건드림).
@@ -131,7 +135,7 @@ bool MySqlAccountStore::Start()
 		return false;
 	}
 
-	dbThread_ = std::jthread([this]
+	dbThread_ = std::jthread([this, onThreadError = std::move(onThreadError)]
 		{
 			mysql_thread_init(); // 이 스레드에서 MySQL API를 쓰기 전에 한 번.
 			spdlog::info("[DB] thread started");
@@ -143,6 +147,7 @@ bool MySqlAccountStore::Start()
 			catch (const std::exception& e)
 			{
 				spdlog::critical("[DB] thread error: {}", e.what());
+				onThreadError();
 			}
 			mysql_thread_end(); // 스레드별 자원 정리.
 		});
@@ -163,13 +168,31 @@ void MySqlAccountStore::Stop()
 	}
 }
 
+bool MySqlAccountStore::TryReserveJob()
+{
+	// 늘리는 쪽은 로직 스레드 하나뿐이라 검사와 증가 사이에 값이 커지지 않는다.
+	if (pendingJobs_ >= kMaxPendingJobs)
+	{
+		spdlog::warn("[DB] job queue full ({}), request rejected", kMaxPendingJobs);
+		return false;
+	}
+	++pendingJobs_;
+	return true;
+}
 
 void MySqlAccountStore::Register(std::string loginId, std::string password, RegisterCallback registerCallback)
 {
+	if (!TryReserveJob())
+	{
+		asio::post(logicIo_, [registerCallback = std::move(registerCallback)] { registerCallback(AuthResult::ServerError); });
+		return;
+	}
+
 	// 문자열은 move로 람다에 옮긴다. 이 함수가 리턴한 뒤에도 DB 스레드에서 써야 하므로 참조로 잡으면 안된다.
 
 	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password), registerCallback = std::move(registerCallback)]()mutable
 		{
+			--pendingJobs_;
 			const AuthResult result = EnsureConnected() ? DoRegister(loginId, password) : AuthResult::ServerError;
 			asio::post(logicIo_, [registerCallback = std::move(registerCallback),result]
 				{
@@ -180,8 +203,15 @@ void MySqlAccountStore::Register(std::string loginId, std::string password, Regi
 
 void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCallback loginCallback)
 {
+	if (!TryReserveJob())
+	{
+		asio::post(logicIo_, [loginCallback = std::move(loginCallback)] { loginCallback(AuthResult::ServerError, {}); });
+		return;
+	}
+
 	asio::post(dbIo_, [this,loginId=std::move(loginId),password=std::move(password), loginCallback = std::move(loginCallback)]()mutable
 		{
+			--pendingJobs_;
 			AccountInfo info;
 			const AuthResult result = EnsureConnected() ? DoLogin(loginId, password, info) : AuthResult::ServerError;
 			asio::post(logicIo_, [loginCallback = std::move(loginCallback),result,info=std::move(info)]
@@ -193,8 +223,15 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 
 void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback)
 {
+	if (!TryReserveJob())
+	{
+		asio::post(logicIo_, [characterListCallback = std::move(characterListCallback)] { characterListCallback(AuthResult::ServerError, {}); });
+		return;
+	}
+
 	asio::post(dbIo_, [this, accountId, characterListCallback = std::move(characterListCallback)]() mutable
 		{
+			--pendingJobs_;
 			std::vector<CharacterInfo> characters;
 			const AuthResult result = EnsureConnected() ? DoListCharacters(accountId, characters) : AuthResult::ServerError;
 			asio::post(logicIo_, [characterListCallback = std::move(characterListCallback), result, characters = std::move(characters)]() mutable
@@ -206,15 +243,40 @@ void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback
 
 void MySqlAccountStore::SaveTownPosition(uint64_t characterId, TownPosition pos)
 {
-	// 값으로 캡쳐한다: 이 람다는 나중에 DB 스레드에서 돈다. 참조로 잡으면 그때 이미 사라진 변수를 읽는다.
-	asio::post(dbIo_, [this, characterId, pos]()
+	// 로그인 대기열(TryReserveJob)과 따로 제한한다: 로그인이 몰렸다고 위치를 버리면 안 된다.
+	// 캐릭터마다 최신 위치 하나만 두고 작업도 하나만 넣으므로, 같은 캐릭터가 여러 번 저장해도 대기열이 늘지 않는다.
+	{
+		std::lock_guard lock(positionMutex_);
+		if (auto it = pendingPositions_.find(characterId); it != pendingPositions_.end())
 		{
+			it->second = pos; // 이미 넣은 작업이 이 값을 저장한다.
+			return;
+		}
+		if (pendingPositions_.size() >= kMaxPendingPositions)
+		{
+			spdlog::error("[DB] town position queue full ({}), save dropped characterId={}", kMaxPendingPositions, characterId);
+			return;
+		}
+		pendingPositions_.emplace(characterId, pos);
+	}
+
+	asio::post(dbIo_, [this, characterId]
+		{
+			TownPosition latest;
+			{
+				// 꺼낸 뒤에 온 저장은 새 작업으로 들어온다. DB를 기다리는 동안 잠그지 않는다.
+				std::lock_guard lock(positionMutex_);
+				auto it = pendingPositions_.find(characterId);
+				latest = it->second;
+				pendingPositions_.erase(it);
+			}
+
 			if (!EnsureConnected())
 			{
 				spdlog::error("[DB] town position save skipped (no connection) characterId={}", characterId);
 				return;
 			}
-			DoSaveTownPosition(characterId, pos);
+			DoSaveTownPosition(characterId, latest);
 		});
 	// 돌려줄 결과가 없으므로 logicIo_로 다시 post하지 않는다.
 }
@@ -316,6 +378,7 @@ AuthResult MySqlAccountStore::DoLogin(const std::string& loginId, const std::str
 	const int fetch = mysql_stmt_fetch(stmt.get());
 	if (fetch == MYSQL_NO_DATA)
 	{
+		VerifyDummyPassword(password);
 		return AuthResult::WrongCredentials; // ID 없음 (비번 틀림과 구분 안 함)
 	}
 
@@ -675,6 +738,9 @@ bool MySqlAccountStore::Connect()
 	}
 
 	mysql_options(conn_, MYSQL_SET_CHARSET_NAME, "utf8mb4");
+	mysql_options(conn_, MYSQL_OPT_CONNECT_TIMEOUT, &kDbTimeoutSec);
+	mysql_options(conn_, MYSQL_OPT_READ_TIMEOUT, &kDbTimeoutSec);
+	mysql_options(conn_, MYSQL_OPT_WRITE_TIMEOUT, &kDbTimeoutSec);
 
 	if (!mysql_real_connect(conn_, config_.host.c_str(), config_.user.c_str(), config_.password.c_str(), config_.database.c_str(), config_.port, nullptr, 0))
 	{

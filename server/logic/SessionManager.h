@@ -46,6 +46,8 @@ struct PlayerSession
 	CharacterInfo character;								// characterId == 0 이면 아직 안 고름.
 	std::chrono::steady_clock::time_point connectedAt;		// 로그인 타임아웃 기준 (Add에서 기록)
 	bool disconnecting = false;								// Disconnect 호출 후 OnDisconnected 전까지 후속 패킷 차단.
+	bool authPending = false;								// 가입/로그인 결과 대기 중. 세션마다 한 번에 하나만 (해시가 느려서 DB 대기열이 쌓이지 않게).
+	bool characterQueryPending = false;						// 캐릭터 목록/선택의 DB 결과 대기 중. 세션마다 한 번에 하나만.
 	PlayerLocation location = PlayerLocation::None;
 	PlayerLocation townFallbackLocation = PlayerLocation::None; // 마을 이동 실패 시 되돌아갈 위치 (캐릭선택=None, 레이드=InRaid).
 	uint64_t townDediSessionId = 0;							// TownPending, InTown일 때의 마을 데디, 0이면 없음.

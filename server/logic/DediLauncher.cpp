@@ -8,6 +8,7 @@
 #endif
 #include "windows.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <system_error>
 
@@ -90,17 +91,31 @@ DediLauncher::~DediLauncher()
 	}
 }
 
-bool DediLauncher::CanLaunch() const
+size_t DediLauncher::LaunchCapacity() const
 {
-	if (!Enabled() || AllocatePort() == 0)
+	if (!Enabled() || processes_.size() >= config_.maxInstances)
 	{
-		return false;
+		return 0;
 	}
+
 	std::error_code ec; // 예외 대신 false.
-	return std::filesystem::is_regular_file(Utf8ToWide(config_.exePath), ec);
+	if (!std::filesystem::is_regular_file(Utf8ToWide(config_.exePath), ec))
+	{
+		return 0;
+	}
+
+	size_t freePorts = 0;
+	for (uint32_t port = config_.portMin; port <= config_.portMax; ++port)
+	{
+		if (!processes_.contains(static_cast<uint16_t>(port)))
+		{
+			++freePorts;
+		}
+	}
+	return std::min(freePorts, config_.maxInstances - processes_.size());
 }
 
-uint16_t DediLauncher::LaunchRaid()
+uint64_t DediLauncher::LaunchRaid()
 {
 	if (!Enabled())
 	{
@@ -114,6 +129,9 @@ uint16_t DediLauncher::LaunchRaid()
 		return 0;
 	}
 
+	// 데디가 D2S_Register에 그대로 실어 보내 어느 실행인지 증명한다 (포트는 재사용되므로 포트만으로는 구분할 수 없다).
+	const uint64_t launchId = nextLaunchId_++;
+
 	// CreateProcessW의 lpCommandLine은 내부적으로 수정될 수 있으므로 수정 가능한 std::wstring 버퍼를 넘긴다.
 	const std::string cmdUtf8 =
 		"\"" + config_.exePath + "\" "
@@ -122,6 +140,7 @@ uint16_t DediLauncher::LaunchRaid()
 		+ " -DediRole=raid"
 		+ " -MatchServer=" + config_.matchServerAddr
 		+ " -PublicIp=" + config_.publicIp
+		+ " -LaunchId=" + std::to_string(launchId)
 		+ " -log";
 
 	std::wstring cmdLine = Utf8ToWide(cmdUtf8);
@@ -159,26 +178,36 @@ uint16_t DediLauncher::LaunchRaid()
 		return 0;
 	}
 
-	if (jobHandle_)
+	// Job에 묶지 못하면 MatchServer가 죽을 때 고아로 남고, 깨우지 못하면 영원히 멈춰 있다. 둘 다 실행 실패로 본다.
+	const char* failedStep = nullptr;
+	if (jobHandle_ && !AssignProcessToJobObject(static_cast<HANDLE>(jobHandle_), pi.hProcess))
 	{
-		if (!AssignProcessToJobObject(static_cast<HANDLE>(jobHandle_), pi.hProcess))
-		{
-			spdlog::warn("[Launcher] AssignProcessToJobObject failed for pid {} (err={})", pi.dwProcessId, GetLastError());
-		}
+		failedStep = "AssignProcessToJobObject";
+	}
+	else if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1))
+	{
+		failedStep = "ResumeThread";
 	}
 
-	ResumeThread(pi.hThread);
+	if (failedStep)
+	{
+		spdlog::error("[Launcher] {} failed for pid {} port {} (err={}), terminate", failedStep, pi.dwProcessId, port, GetLastError());
+		TerminateProcess(pi.hProcess, 1); // 아직 실행된 적이 없어 포트를 잡고 있지 않다.
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		return 0;
+	}
 	CloseHandle(pi.hThread);	// 스레드 핸들은 더 이상 쓰지 않으므로 즉시 닫는다 (핸들 누수 방지).
 
-	processes_.emplace(port, LaunchedProcess{ pi.hProcess,pi.dwProcessId });
-	spdlog::info("[Launcher] launched raid dedi pid={} port={}", pi.dwProcessId, port);
+	processes_.emplace(port, LaunchedProcess{ launchId, pi.hProcess, pi.dwProcessId });
+	spdlog::info("[Launcher] launched raid dedi launchId={} pid={} port={}", launchId, pi.dwProcessId, port);
 
-	return port;
+	return launchId;
 }
 
-std::vector<uint16_t> DediLauncher::PollExited()
+std::vector<uint64_t> DediLauncher::PollExited()
 {
-	std::vector<uint16_t> exitedPorts;
+	std::vector<uint64_t> exitedLaunchIds;
 
 	for (auto it = processes_.begin();it != processes_.end();)
 	{
@@ -189,9 +218,9 @@ std::vector<uint16_t> DediLauncher::PollExited()
 		{
 			DWORD exitCode = 0;
 			GetExitCodeProcess(handle, &exitCode);
-			spdlog::info("[Launcher] raid dedi pid={} port={} exited (code={})", it->second.pid, it->first, exitCode);
+			spdlog::info("[Launcher] raid dedi launchId={} pid={} port={} exited (code={})", it->second.launchId, it->second.pid, it->first, exitCode);
 			CloseHandle(handle);
-			exitedPorts.push_back(it->first);
+			exitedLaunchIds.push_back(it->second.launchId);
 			it = processes_.erase(it);
 		}
 		else
@@ -199,27 +228,45 @@ std::vector<uint16_t> DediLauncher::PollExited()
 			++it;
 		}
 	}
-	return exitedPorts;
+	return exitedLaunchIds;
 }
 
-void DediLauncher::Stop(uint16_t port)
+void DediLauncher::Stop(uint64_t launchId)
 {
-	auto it = processes_.find(port);
-	if (it == processes_.end())
+	for (auto& [port, proc] : processes_)
 	{
+		if (proc.launchId != launchId || proc.stopping)
+		{
+			continue;
+		}
+
+		spdlog::info("[Launcher] stopping raid dedi launchId={} pid={} port={}", launchId, proc.pid, port);
+		if (!TerminateProcess(static_cast<HANDLE>(proc.processHandle), 0))
+		{
+			// 이미 종료된 프로세스여도 실패한다. 어느 쪽이든 PollExited가 종료를 확인할 때까지 포트를 쥐고 있는다.
+			spdlog::warn("[Launcher] TerminateProcess failed for pid {} (err={})", proc.pid, GetLastError());
+		}
+		proc.stopping = true;
 		return;
 	}
-
-	HANDLE handle = static_cast<HANDLE>(it->second.processHandle);
-	spdlog::info("[Launcher] stopping raid dedi pid={} port={}", it->second.pid, port);
-	TerminateProcess(handle, 0);
-	CloseHandle(handle);
-	processes_.erase(it);
 }
 
-bool DediLauncher::IsManaged(uint16_t port) const
+bool DediLauncher::IsManaged(uint64_t launchId) const
 {
-	return processes_.contains(port);
+	return std::any_of(processes_.begin(), processes_.end(),
+		[launchId](const auto& entry) { return entry.second.launchId == launchId && !entry.second.stopping; });
+}
+
+bool DediLauncher::MatchesPort(uint64_t launchId, uint16_t port) const
+{
+	auto it = processes_.find(port);
+	return it != processes_.end() && it->second.launchId == launchId && !it->second.stopping;
+}
+
+uint64_t DediLauncher::FindLaunchId(uint16_t port) const
+{
+	auto it = processes_.find(port);
+	return it == processes_.end() ? 0 : it->second.launchId;
 }
 
 uint16_t DediLauncher::AllocatePort() const

@@ -1,5 +1,10 @@
 #include "Session.h"
 
+namespace
+{
+	constexpr size_t kMaxSendQueueBytes = 1024 * 1024; // 받지 않는 상대 때문에 메모리가 끝없이 늘지 않게.
+}
+
 Session::Session(asio::ip::tcp::socket socket, asio::io_context& logicIo,INetworkHandler& handler,uint64_t id)
 	:socket_(std::move(socket)), logicIo_(logicIo), handler_(handler), id_(id)
 {
@@ -39,13 +44,34 @@ void Session::Send(PacketId id, const uint8_t* body, uint16_t bodyLen)
 		return;
 	}
 
+	if (sendOverflowed_)
+	{
+		return;
+	}
+
+	// 버퍼를 만들기 전에 자리를 먼저 잡는다. strand에서 세면 post된 채 기다리는 버퍼가 한도에 안 잡힌다.
+	const size_t frameSize = kHeaderSize + bodyLen;
+	if (queuedBytes_.fetch_add(frameSize) + frameSize > kMaxSendQueueBytes)
+	{
+		queuedBytes_ -= frameSize;
+		if (!sendOverflowed_.exchange(true)) // 경고와 끊기는 한 번만.
+		{
+			spdlog::warn("[Session {}] send queue over {} bytes, disconnect", id_, kMaxSendQueueBytes);
+			asio::post(socket_.get_executor(), [self = shared_from_this()]
+				{
+					self->Close(asio::error::make_error_code(asio::error::no_buffer_space));
+				});
+		}
+		return;
+	}
+
 	// 헤더 만들기.
 	PacketHeader hdr{};
 	hdr.bodyLen = bodyLen;
 	hdr.id = static_cast<uint16_t>(id);
 
 	// [헤더][본문]을 담은 버퍼를 새로 만들고 복사.
-	std::vector<uint8_t> buf(kHeaderSize + bodyLen);
+	std::vector<uint8_t> buf(frameSize);
 	std::memcpy(buf.data(), &hdr, kHeaderSize);
 	if (bodyLen > 0)
 	{
@@ -58,6 +84,7 @@ void Session::Send(PacketId id, const uint8_t* body, uint16_t bodyLen)
 			// 여기부터는 세션 strand 안에서 실행된다.
 			if (self->closed_)
 			{
+				self->queuedBytes_ -= buf.size();
 				return;
 			}
 
@@ -195,9 +222,20 @@ void Session::DoWrite()
 			if (ec)
 			{
 				Close(ec);
+			}
+
+			if (closed_)
+			{
+				// 쓰는 중인 버퍼는 이 콜백이 올 때까지 살아 있어야 하므로 Close가 아니라 여기서 비운다.
+				for (const std::vector<uint8_t>& buf : sendQueue_)
+				{
+					queuedBytes_ -= buf.size();
+				}
+				sendQueue_.clear();
 				return;
 			}
 
+			queuedBytes_ -= sendQueue_.front().size();
 			sendQueue_.pop_front();
 
 			if (!sendQueue_.empty())
