@@ -101,9 +101,21 @@ GameConfig LoadGameConfig(const std::string& path)
 				spdlog::warn("[GameConfig] raid.weeklyLock must be true/false, use {}", gameConfig.weeklyLock);
 			}
 		}
+
+		if (auto sec = raid->find("readyCheckSec"); sec != raid->end())
+		{
+			if (sec->is_number_unsigned() && sec->get<uint64_t>() <= 600)
+			{
+				gameConfig.readyCheckSec = static_cast<uint32_t>(sec->get<uint64_t>());
+			}
+			else
+			{
+				spdlog::warn("[GameConfig] raid.readyCheckSec must be 0~600, use {}", gameConfig.readyCheckSec);
+			}
+		}
 	}
 
-	spdlog::info("[GameConfig] minMembersToStart={} weeklyLock={}", gameConfig.minMembersToStart, gameConfig.weeklyLock);
+	spdlog::info("[GameConfig] minMembersToStart={} weeklyLock={} readyCheckSec={}", gameConfig.minMembersToStart, gameConfig.weeklyLock, gameConfig.readyCheckSec);
 
 	// matching (선택. 로컬 테스트에서 시간을 줄일 때).
 	if (auto matching = json.find("matching"); matching != json.end() && matching->is_object())

@@ -61,8 +61,11 @@ enum class PacketId : uint16_t
 	S2C_StartRaidResult			= 51, // {"result":0}  방장에게만. Ok는 "시작 처리를 시작했다" (이후 실패는 StartCancelled)
 									  // RaidLocked면 {"result":24,"characterIds":[21],"resetInSec":3600}: 이번 주에 이미 깬 멤버, 초기화까지 남은 초
 
-	// 52 ~ 54: 준비 확인 (2차)
-	S2C_StartCancelled			= 55, // {"reason":1}  방 멤버 전원 (CancelReason)
+	// 준비 확인. 서버 설정 raid.readyCheckSec가 0이면 쓰지 않고 바로 시작한다. 방장은 시작을 누른 것이 수락이다.
+	S2C_ReadyCheck				= 52, // {"checkId":1,"acceptSec":20,"members":[21,22],"accepted":[21]}  캐릭터 ID. 방 멤버 전원, 수락 창을 띄운다
+	C2S_ReadyResponse			= 53, // {"checkId":1,"accept":true}  지금 창의 checkId가 아니면 무시한다 (응답 없음)
+	S2C_ReadyState				= 54, // {"checkId":1,"characterId":22}  누가 수락할 때마다 전원에게. 거절은 55로 끝난다
+	S2C_StartCancelled			= 55, // {"reason":1,"characterIds":[22]}  방 멤버 전원 (CancelReason). characterIds는 준비 확인이 취소됐을 때만: 거절·무응답·이탈한 사람
 	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
 	// 57: S2C_RaidEnded (3차)
 	S2C_RaidCleared				= 58, // {"matchId":1,"firstClear":true,"record":{"clearedAt":1797973200,"members":[{"characterId":21,"name":"...","classId":1}]}}
@@ -203,7 +206,7 @@ enum class DediState : uint8_t
 enum class RoomState : uint8_t
 {
 	Waiting					= 0, // 모집 중.
-	// ReadyCheck			= 1, (2차)
+	ReadyCheck				= 1, // 방장이 시작을 눌러 멤버의 수락을 기다림.
 	Starting				= 2, // 데디 할당 ~ 전원 도착 전.
 	InGame					= 3, // 레이드 진행 중.
 };
@@ -225,6 +228,10 @@ enum class CancelReason : uint8_t
 	MemberLeft				= 1, // 시작 중 멤버 이탈·끊김.
 	ServerFailed			= 2, // 데디 거절·Ack 초과·데디 끊김.
 	PlayersMissing			= 3, // 70초 안에 전원 도착 안함.
+	ReadyTimeout			= 4, // 준비 확인: 제한 시간 안에 답하지 않은 사람이 있음.
+	Declined				= 5, // 준비 확인: 거절한 사람이 있음.
+	NoServer				= 6, // 모두 수락했는데 빈 레이드 서버가 없어짐.
+	MemberReturned			= 7, // 준비 확인 중 오프라인 멤버가 돌아옴. 묻지 않은 사람을 데려가지 않도록 취소한다.
 };
 
 // 데디 역할. D2S_Register의 "role" 문자열을 서버 안에서는 이걸로 들고 있는다.

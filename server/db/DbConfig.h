@@ -40,6 +40,7 @@ struct GameConfig
 	std::optional<std::string> dediKey;	// "dedi"."key". 없으면 데디 등록 전부 거절. 값은 로그에 찍지 않는다.
 	uint32_t minMembersToStart = 2;		// "raid"."minMembersToStart" (1~4). 개발 중엔 1
 	bool weeklyLock = true;				// "raid"."weeklyLock". 이번 주에 깬 캐릭터의 레이드 시작·매칭을 막는다. 개발 중 반복 테스트할 때 false
+	uint32_t readyCheckSec = 0;			// "raid"."readyCheckSec" (0~600). 파티방 시작 때 멤버 수락 제한 시간. 0이면 묻지 않고 바로 시작.
 	uint32_t matchQuickAfterSec = 10;	// "matching"."quickAfterSec". 이만큼 기다리면 빠른 매칭. 테스트용으로 줄인 값, 원래 120.
 	uint32_t matchAcceptSec = 20;		// "matching"."acceptSec". 수락 제한 시간.
 

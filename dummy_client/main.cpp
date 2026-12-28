@@ -2860,6 +2860,234 @@ void RunClear(const std::string& idPrefix, const std::string& pw, bool afterRest
 	spdlog::info("[clear] done: {} failed", g_partyFail);
 }
 
+// 파티방 준비 확인 (raid.readyCheckSec > 0 필요). A가 방장, B·C가 멤버, D는 입장 신청자
+void RunReady(const std::string& idPrefix, const std::string& pw)
+{
+	using enum PacketId;
+	enum { A, B, C, D };
+	using Ids = std::vector<uint64_t>;
+	const nlohmann::json none = nlohmann::json::object();
+
+	MatchBench t;
+	if (!t.Setup(idPrefix, pw, { 1, 2, 3, 4 }))
+	{
+		++g_partyFail;
+		return;
+	}
+	const std::vector<int> team = { A, B, C };
+
+	// 다음 패킷이 id인가. 아니면 discarded
+	const auto take = [&](int i, PacketId id, int ms = 2000)
+		{
+			auto pkt = t.Next(i, ms);
+			return pkt && pkt->first == static_cast<uint16_t>(id) ? pkt->second : nlohmann::json(nlohmann::json::value_t::discarded);
+		};
+	const auto roomState = [&](const std::vector<int>& who, RoomState state, const std::string& step)
+		{
+			bool ok = true;
+			for (int i : who)
+			{
+				const nlohmann::json j = take(i, S2C_RoomUpdate);
+				ok = ok && !j.is_discarded() && j["room"].value("state", -1) == static_cast<int>(state);
+			}
+			Check(ok, step + " RoomUpdate state " + std::to_string(static_cast<int>(state)) + " for all");
+		};
+	int acceptSec = 0;
+	// 방장이 시작 → 51 Ok, 전원 RoomUpdate(ReadyCheck), 52. checkId를 돌려준다
+	const auto begin = [&](const std::vector<int>& who, const std::string& step)
+		{
+			t.Beat();
+			ExpectResult(t.P(A), Request(t.P(A), C2S_StartRaid, none, S2C_StartRaidResult), 0, step + " start -> Ok");
+			Ids ids;
+			for (int i : who)
+			{
+				ids.push_back(t.cids[i]);
+			}
+			uint64_t checkId = 0;
+			bool ok = true;
+			for (int i : who)
+			{
+				const nlohmann::json update = take(i, S2C_RoomUpdate);
+				const nlohmann::json check = take(i, S2C_ReadyCheck);
+				ok = ok && !update.is_discarded() && update["room"].value("state", -1) == static_cast<int>(RoomState::ReadyCheck)
+					&& !check.is_discarded() && check["members"].get<Ids>() == ids && check["accepted"].get<Ids>() == Ids{ t.cids[A] };
+				if (ok)
+				{
+					checkId = check.value("checkId", uint64_t{ 0 });
+					acceptSec = check.value("acceptSec", 0);
+				}
+			}
+			Check(ok && checkId != 0 && acceptSec > 0, step + " ReadyCheck for all, host already accepted");
+			return checkId;
+		};
+	const auto answer = [&](int i, uint64_t checkId, bool accept) { SendNoReply(t.P(i), C2S_ReadyResponse, { {"checkId", checkId}, {"accept", accept} }); };
+	const auto accepted = [&](const std::vector<int>& who, int i, uint64_t checkId, const std::string& step)
+		{
+			answer(i, checkId, true);
+			bool ok = true;
+			for (int m : who)
+			{
+				const nlohmann::json j = take(m, S2C_ReadyState);
+				ok = ok && !j.is_discarded() && j.value("checkId", uint64_t{ 0 }) == checkId && j.value("characterId", uint64_t{ 0 }) == t.cids[i];
+			}
+			Check(ok, step + " " + t.P(i).name + " accepts -> ReadyState for all");
+		};
+	const auto cancelled = [&](const std::vector<int>& who, CancelReason reason, const Ids& ids, const std::string& step, int ms = 2000)
+		{
+			bool ok = true;
+			for (int i : who)
+			{
+				const nlohmann::json j = take(i, S2C_StartCancelled, ms);
+				ok = ok && !j.is_discarded() && j.value("reason", -1) == static_cast<int>(reason) && j.value("characterIds", Ids{}) == ids;
+			}
+			Check(ok, step + " StartCancelled reason " + std::to_string(static_cast<int>(reason)) + " for all");
+			roomState(who, RoomState::Waiting, step);
+		};
+	const auto quietAll = [&](const std::vector<int>& who, const std::string& step)
+		{
+			bool ok = true;
+			for (int i : who)
+			{
+				ok = !t.Next(i, 200) && ok;
+			}
+			Check(ok, step);
+		};
+
+	// 준비: B·C 입장, D는 신청만
+	const nlohmann::json made = Request(t.P(A), C2S_CreateRoom, { {"title", "ready test"} }, S2C_CreateRoomResult);
+	const uint64_t roomId = IsOk(made) ? made["room"].value("roomId", uint64_t{ 0 }) : 0;
+	Check(IsOk(JoinApproved(t.P(B), t.P(A), roomId)) && IsOk(JoinApproved(t.P(C), t.P(A), roomId)), "0 B, C join");
+	ExpectResult(t.P(D), Request(t.P(D), C2S_JoinRoom, { {"roomId", roomId} }, S2C_JoinRoomResult), static_cast<int>(RoomResult::JoinPending), "0 D request");
+	for (int i : team)
+	{
+		Drain(t.P(i));
+	}
+
+	// 1) 묻는 동안: 다시 시작·입장 수락 거절, 잘못된 번호·연타 무시, 거절하면 취소
+	ExpectResult(t.P(B), Request(t.P(B), C2S_StartRaid, none, S2C_StartRaidResult), static_cast<int>(StartRaidResult::NotHost), "1 member start -> NotHost");
+	const uint64_t check1 = begin(team, "1");
+	ExpectResult(t.P(A), Request(t.P(A), C2S_StartRaid, none, S2C_StartRaidResult), static_cast<int>(StartRaidResult::AlreadyStarting), "1 start twice -> AlreadyStarting");
+	ExpectResult(t.P(A), Request(t.P(A), C2S_AnswerJoinRequest, { {"characterId", t.cids[D]}, {"accept", true} }, S2C_AnswerJoinResult), static_cast<int>(RoomResult::RoomInGame), "1 accept join during check -> RoomInGame");
+	answer(B, check1 + 100, true);
+	answer(D, check1, true);
+	answer(A, check1, true);
+	SendNoReply(t.P(B), C2S_ReadyResponse, { {"checkId", check1} });
+	quietAll(team, "1 wrong checkId, outsider, host again, no accept field -> ignored");
+	accepted(team, B, check1, "1");
+	answer(B, check1, true);
+	quietAll(team, "1 accept twice is not counted");
+	Check(!RecvWithin(*t.raid, 100), "1 raid dedi is not allocated yet");
+	answer(C, check1, false);
+	cancelled(team, CancelReason::Declined, { t.cids[C] }, "1 C declines");
+	answer(C, check1, true);
+	quietAll(team, "1 late answer is ignored");
+
+	// 2) 무응답
+	const uint64_t check2 = begin(team, "2");
+	Check(check2 != check1, "2 new checkId");
+	answer(C, check1, true);
+	quietAll(team, "2 answer to old check is ignored");
+	accepted(team, B, check2, "2");
+	cancelled(team, CancelReason::ReadyTimeout, { t.cids[C] }, "2 C no answer", acceptSec * 1000 + 3000);
+
+	// 3) 묻는 동안 퇴장. 나간 본인도 취소를 받는다
+	begin(team, "3");
+	SendNoReply(t.P(C), C2S_LeaveRoom, none);
+	cancelled(team, CancelReason::MemberLeft, { t.cids[C] }, "3 C leaves");
+	Check(IsOk(take(C, S2C_LeaveRoomResult)), "3 C LeaveRoomResult");
+	Check(MemberCount(take(A, S2C_RoomUpdate)) == 2 && MemberCount(take(B, S2C_RoomUpdate)) == 2, "3 two members left");
+
+	// 4) 레이드 서버: 처음부터 없으면 묻지 않고, 묻는 동안 없어지면 취소
+	const std::vector<int> pair = { A, B };
+	t.SetRaid(DediState::InGame);
+	const nlohmann::json noServer = Request(t.P(A), C2S_StartRaid, none, S2C_StartRaidResult);
+	if (IsOk(noServer))
+	{
+		spdlog::warn("[ready] stop (raid launcher is usable on this PC)"); // 수락하지 않으므로 진짜 데디는 뜨지 않는다
+		++g_partyFail;
+		return;
+	}
+	ExpectResult(t.P(A), noServer, static_cast<int>(StartRaidResult::NoServerAvailable), "4 no server -> not asked");
+	quietAll(pair, "4 no ReadyCheck");
+	t.SetRaid(DediState::Idle);
+	const uint64_t check4 = begin(pair, "4");
+	t.SetRaid(DediState::InGame);
+	accepted(pair, B, check4, "4");
+	cancelled(pair, CancelReason::NoServer, {}, "4 server is gone after accept");
+	t.SetRaid(DediState::Idle);
+
+	// 5) 모두 수락 → 시작. 대기 중이던 신청(D)은 거절된다
+	Check(IsOk(JoinApproved(t.P(C), t.P(A), roomId)), "5 C joins again");
+	for (int i : team)
+	{
+		Drain(t.P(i));
+	}
+	const uint64_t check5 = begin(team, "5");
+	accepted(team, C, check5, "5");
+	Check(!RecvWithin(*t.raid, 100), "5 not allocated before everyone accepts");
+	accepted(team, B, check5, "5");
+	roomState(team, RoomState::Starting, "5");
+	roomState(team, RoomState::Starting, "5 (join request removed)");
+	ExpectResult(t.P(D), take(D, S2C_JoinRoomResult), static_cast<int>(RoomResult::RoomInGame), "5 D request -> RoomInGame");
+	const auto arrive = [&](size_t players, const std::vector<int>& who, const std::string& step)
+		{
+			const nlohmann::json alloc = t.Quiet(*t.raid, S2D_Allocate);
+			const bool ok = !alloc.is_discarded() && alloc["players"].size() == players;
+			Check(ok, step + " Allocate for " + std::to_string(players));
+			if (!ok)
+			{
+				return false;
+			}
+			SendNoReply(*t.raid, D2S_AllocateAck, { {"matchId", alloc["matchId"]}, {"ok", true} });
+			bool traveled = true;
+			for (int i : who)
+			{
+				traveled = !t.Quiet(t.P(i), S2C_TravelToRaid).is_discarded() && traveled;
+			}
+			Check(traveled, step + " TravelToRaid for all");
+			t.SetRaid(DediState::InGame);
+			roomState(who, RoomState::InGame, step);
+			return traveled;
+		};
+	if (!arrive(3, team, "5"))
+	{
+		return;
+	}
+
+	// 6) 레이드 중 끊긴 오프라인 자리는 묻지 않는다. 묻는 동안 돌아오면 취소
+	t.P(C).socket.close();
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	t.SetRaid(DediState::Idle);
+	for (int i : pair)
+	{
+		Drain(t.P(i));
+	}
+	begin(pair, "6 offline C is not asked,");
+	{
+		asio::ip::tcp::resolver resolver(t.io);
+		t.P(C).socket = asio::ip::tcp::socket(t.io);
+		asio::connect(t.P(C).socket, resolver.resolve("127.0.0.1", "7777"));
+		const bool ready = SetupPlayer(t.P(C), idPrefix + "C", pw)
+			&& IsOk(Request(t.P(C), C2S_SelectCharacter, { {"characterId", t.cids[C]} }, S2C_SelectCharacterResult));
+		Check(ready, "6 C logs in again");
+		EnterTown(t.P(C));
+	}
+	cancelled(pair, CancelReason::MemberReturned, { t.cids[C] }, "6 C comes back");
+
+	// 7) 혼자면 묻지 않고 바로 시작
+	while (auto pkt = RecvQuiet(*t.raid, 100)) // C가 끊길 때 온 S2D_Kick을 비운다. 준비 확인 취소는 데디에 아무것도 보내지 않는다
+	{
+		Check(pkt->first == static_cast<uint16_t>(S2D_Kick), "7 raid dedi got only Kick");
+	}
+	t.Beat();
+	const nlohmann::json solo = Request(t.P(D), C2S_CreateRoom, { {"title", "solo"} }, S2C_CreateRoomResult);
+	Check(IsOk(solo), "7 D creates room");
+	ExpectResult(t.P(D), Request(t.P(D), C2S_StartRaid, none, S2C_StartRaidResult), 0, "7 solo start -> Ok");
+	arrive(1, { D }, "7 no ReadyCheck,");
+
+	spdlog::info("[ready] done: {} failed", g_partyFail);
+}
+
 int main(int argc, char* argv[])
 {
 	// 사용법: dummy_client.exe [번호] [모드] [모드별 인자...]
@@ -2880,6 +3108,7 @@ int main(int argc, char* argv[])
 	//         matchquick <idPrefix> <password> (4-10: 계정 <prefix>A~D로 빠른 매칭 전환 검사. 기본 설정이면 2분 넘게 걸림)
 	//         clear    <idPrefix> <password> (4-12: 계정 <prefix>A~D로 클리어 기록·주간 제한 검사. 클리어 기록이 DB에 남는다. MatchServer 폴더에서 실행)
 	//         clearcheck <idPrefix> <password> (4-12: clear 뒤 서버를 다시 켜고 같은 계정으로 실행)
+	//         ready    <idPrefix> <password> (4-11: 계정 <prefix>A~D로 파티방 준비 확인 검사. raid.readyCheckSec > 0, minMembersToStart 1 필요. MatchServer 폴더에서 실행)
 	//         dedi                        (1차-a: 데디 등록·하트비트·거절 7가지. MatchServer 폴더에서 실행, 약 25초)
 	//         raid     <idPrefix> <password> (1차-b: 계정 <prefix>A~C로 시작 성공·거절·늦은 Ack·이탈·Ack 초과·데디 끊김. minMembersToStart<=2 필요)
 	//   주의: 3-3부터 normal/split/merge는 로그인 없이 Echo를 보내므로 서버가 끊는 게 정상
@@ -3053,6 +3282,17 @@ int main(int argc, char* argv[])
 			RunClear(argv[3], argv[4], mode == "clearcheck");
 			return g_partyFail == 0 ? 0 : 1;
 		}
+		else if (mode == "ready")
+		{
+			if (argc < 5)
+			{
+				spdlog::error("usage: dummy_client.exe <no> ready <idPrefix> <password>");
+				return 1;
+			}
+			socket.close(); // 플레이어 + 데디 연결을 따로 만든다
+			RunReady(argv[3], argv[4]);
+			return g_partyFail == 0 ? 0 : 1;
+		}
 		else if (mode == "match" || mode == "matchquick")
 		{
 			if (argc < 5)
@@ -3072,7 +3312,7 @@ int main(int argc, char* argv[])
 		}
 		else
 		{
-			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|search|chat|match|matchquick|dedi)", mode);
+			spdlog::error("unknown mode: {} (normal|split|split6|merge|oversize|register|login|loginecho|chars|charsnologin|world|selectchar|room|party|join|raid|town|worlds|search|chat|match|matchquick|ready|dedi)", mode);
 			return 1;
 		}
 

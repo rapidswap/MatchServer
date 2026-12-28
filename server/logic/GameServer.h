@@ -59,8 +59,23 @@ private:
 
 	// 이번 주(수요일 06시 이후)에 이미 클리어한 캐릭터인가. 설정으로 껐으면 항상 false.
 	bool IsRaidLocked(const CharacterInfo& character) const;
+	// 이번 주에 이미 클리어한 접속 중인 멤버. 비어 있으면 시작해도 된다.
+	std::vector<uint64_t> FindRaidLockedMembers(const Room& room);
+	// 아직 앞선 레이드 안에 있거나 이동 중인 멤버가 있는가.
+	bool HasBusyMember(const Room& room);
 	// 클리어 기록: 같이 시작한 사람 모두를 잠그고 DB에 저장한다. 저장이 끝나면 레이드 안의 사람에게 S2C_RaidCleared.
 	void RecordRaidClear(const Room& room);
+
+	// 준비 확인: 방장이 시작하면 접속 중인 멤버에게 수락을 받는다 (raid.readyCheckSec가 0이면 쓰지 않는다).
+	void HandleReadyResponse(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	// 방을 ReadyCheck로 바꾸고 전원에게 수락 창을 띄운다. 방장은 수락한 것으로 친다.
+	void BeginReadyCheck(Room& room);
+	// 준비 확인을 끝내고 방을 Waiting으로 되돌린다. 클라에는 알리지 않는다.
+	void EndReadyCheck(Room& room);
+	// 준비 확인 취소. characterIds는 취소의 원인이 된 멤버. 전원에게 StartCancelled + RoomUpdate(Waiting). ReadyCheck가 아니면 아무것도 안 한다.
+	void CancelReadyCheck(Room& room, CancelReason reason, const std::vector<uint64_t>& characterIds);
+	// 매 틱: 수락 시간 초과.
+	void TickReadyChecks(std::chrono::steady_clock::time_point now);
 
 	void HandleChat(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 
@@ -216,6 +231,8 @@ private:
 
 	// 서버가 켜진 뒤의 클리어 시각 (characterId -> 유닉스 초). DB 저장이 늦거나 실패해도, 접속이 끊긴 사람도 바로 잠기게.
 	std::unordered_map<uint64_t, int64_t> clearedAt_;
+
+	uint64_t nextReadyCheckId_ = 1;
 
 	uint64_t nextMatchId_ = 1;	// 레이드 시작마다 발급 (1차-b)
 
