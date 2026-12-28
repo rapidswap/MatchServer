@@ -1224,29 +1224,53 @@ void RunRaid(const std::string& idPrefix, const std::string& pw)
 		Check(CancelReasonOf(a) == 2 && LastRoomState(a) == 0 && CancelReasonOf(Drain(B)) == 2, "4 -> StartCancelled(ServerFailed), Waiting");
 	}
 
-	// 5) 레이드 중 데디 끊김 → 방 Waiting 복귀 (1차 임시)
+	// 5) 레이드 중 데디 연결만 끊김 → 30초 동안 방을 유지하고, 같은 instanceId로 돌아오면 이어서 진행
+	const nlohmann::json none = nlohmann::json::object();
+	const auto startToInGame = [&](Player& dedi, const std::string& step)
+		{
+			ExpectResult(A, Request(A, C2S_StartRaid, none, S2C_StartRaidResult), 0, step + " start -> Ok");
+			Drain(B);
+			auto alloc = RecvWithin(dedi, 2000);
+			const uint64_t matchId = alloc ? alloc->second.value("matchId", uint64_t{ 0 }) : 0;
+			SendNoReply(dedi, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
+			DediStatus(dedi, DediState::InGame, 2);
+			Check(LastRoomState(Drain(A)) == 3 && LastRoomState(Drain(B)) == 3, step + " room InGame before dedi loss");
+		};
 	{
-		auto d2Opt = RegisterTestDedi(io, "dedi2", *key);
-		Check(d2Opt.has_value(), "5 dedi2 registered");
-		if (!d2Opt)
+		auto d2 = RegisterTestDedi(io, "dedi2", *key);
+		Check(d2.has_value(), "5 dedi2 registered");
+		if (!d2)
 		{
 			return;
 		}
-		Player& d2 = *d2Opt;
-		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 0, "5 start -> Ok");
-		Drain(B);
-		auto alloc = RecvWithin(d2, 2000);
-		const uint64_t matchId = alloc ? alloc->second.value("matchId", uint64_t{ 0 }) : 0;
-		SendNoReply(d2, D2S_AllocateAck, { {"matchId", matchId}, {"ok", true} });
-		DediStatus(d2, DediState::InGame, 2);
-		Check(LastRoomState(Drain(A)) == 3 && LastRoomState(Drain(B)) == 3, "5 room InGame before dedi loss");
+		startToInGame(*d2, "5");
 
-		d2.socket.close();
-		const Packets a = Drain(A, 500);
+		d2->socket.close();
+		Check(Drain(A, 500).empty() && Drain(B).empty(), "5 dedi lost in game -> room is kept (no packet)");
+		ExpectResult(A, Request(A, C2S_StartRaid, none, S2C_StartRaidResult), 22, "5 start while waiting for dedi -> AlreadyStarting");
+
+		auto d3 = RegisterTestDedi(io, "dedi3", *key);
+		Check(d3.has_value(), "5 dedi reconnects with same instanceId");
+		if (!d3)
+		{
+			return;
+		}
+		DediStatus(*d3, DediState::InGame, 2);
+		Drain(A);
+		Drain(B);
+		DediStatus(*d3, DediState::Idle); // 새 연결의 보고가 방에 반영되면 다시 이어진 것이다
+		Check(LastRoomState(Drain(A)) == 0 && LastRoomState(Drain(B)) == 0, "5 raid end from reconnected dedi -> room Waiting");
+
+		// 6) 30초 안에 돌아오지 않음 → 방 Waiting
+		startToInGame(*d3, "6");
+		const auto lostAt = std::chrono::steady_clock::now();
+		d3->socket.close();
+		const auto update = RecvWithin(A, 35000);
+		const double sec = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - lostAt).count() / 1000.0;
+		Check(update && LastRoomState({ *update }) == 0 && sec >= 29.0 && sec < 33.0, "6 dedi does not come back -> room Waiting after " + std::to_string(sec) + "s");
 		const Packets b = Drain(B);
-		Check(LastRoomState(a) == 0 && CancelReasonOf(a) == -1 && LastRoomState(b) == 0,
-			"5 dedi lost in game -> room Waiting (no StartCancelled)");
-		ExpectResult(A, Request(A, C2S_StartRaid, nlohmann::json::object(), S2C_StartRaidResult), 23, "5 start after dedi gone -> NoServerAvailable");
+		Check(LastRoomState(b) == 0 && CancelReasonOf(b) == -1, "6 no StartCancelled");
+		ExpectResult(A, Request(A, C2S_StartRaid, none, S2C_StartRaidResult), 23, "6 start after dedi gone -> NoServerAvailable");
 	}
 
 	spdlog::info("[raid] done: {} failed (arrival 70s timeout not covered)", g_partyFail);
