@@ -1861,7 +1861,30 @@ void RunWorlds(const std::string& idPrefix, const std::string& pw)
 	Check(ResultOf(Request(A, C2S_SelectWorld, { {"worldId", 1} }, S2C_SelectWorldResult)) == static_cast<int>(AuthResult::InvalidRequest),
 		"6 reselect world in room -> InvalidRequest");
 
-	spdlog::info("[worlds] done: {} failed (other-world exclusion needs a 2nd world in kWorlds)", g_partyFail);
+	// 7) 월드 2: 월드 1 전용 데디로는 가지 않고, 월드 2 데디가 생기면 그쪽으로 간다
+	DediStatus(T, DediState::Idle); // 하트비트
+	Check(IsOk(Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)), "7 leave room");
+	Check(IsOk(Request(A, C2S_SelectWorld, { {"worldId", 2} }, S2C_SelectWorldResult)), "7 select world 2");
+	Check(IsOk(Request(A, C2S_SelectCharacter, { {"characterId", cidA} }, S2C_SelectCharacterResult)), "7 select character");
+	EnterTown(A);
+	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::NoServer), "7 only world-1 dedi -> NoServer");
+
+	std::optional<Player> town2Opt;
+	Check(RegisterWithWorld(io, "townW2", *key, "town", 2, &town2Opt), "7 town worldId 2 -> registered");
+	if (!town2Opt)
+	{
+		return;
+	}
+	Player& T2 = *town2Opt;
+	DediStatus(T2, DediState::Idle);
+	EnterTown(A);
+	auto expect2 = RecvExpectPlayer(T2);
+	Check(expect2 && expect2->value("characterId", uint64_t{ 0 }) == cidA, "7 world-2 player -> ExpectPlayer at world-2 dedi");
+	TownAck(T2, cidA, true);
+	Check(TownResultOf(A) == 0, "7 A TravelToTown");
+	ExpectNothing(T, "7 world-1 dedi gets nothing");
+
+	spdlog::info("[worlds] done: {} failed", g_partyFail);
 }
 
 // ===== 방 제목 검색 (DESIGN 4-9): 검색어, 정렬, 개수·크기 제한 =====

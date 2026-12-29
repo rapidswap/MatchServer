@@ -12,6 +12,7 @@ struct WorldDef
 
 inline constexpr std::array kWorlds = {
 	WorldDef{1,"루페온"},
+	WorldDef{2,"실리안"},
 };
 
 // 목록에 없으면 nullptr, 클라가 보낸 숫자를 그대로 받으므로 int64_t로 받는다.
