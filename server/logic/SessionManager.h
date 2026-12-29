@@ -48,6 +48,7 @@ struct PlayerSession
 	bool disconnecting = false;								// Disconnect 호출 후 OnDisconnected 전까지 후속 패킷 차단.
 	bool authPending = false;								// 가입/로그인 결과 대기 중. 세션마다 한 번에 하나만 (해시가 느려서 DB 대기열이 쌓이지 않게).
 	bool characterQueryPending = false;						// 캐릭터 목록/선택의 DB 결과 대기 중. 세션마다 한 번에 하나만.
+	bool worldQueryPending = false;							// 월드 목록의 캐릭터 수를 DB에서 읽는 중.
 	PlayerLocation location = PlayerLocation::None;
 	PlayerLocation townFallbackLocation = PlayerLocation::None; // 마을 이동 실패 시 되돌아갈 위치 (캐릭선택=None, 레이드=InRaid).
 	uint64_t townDediSessionId = 0;							// TownPending, InTown일 때의 마을 데디, 0이면 없음.

@@ -29,9 +29,10 @@ void MemoryAccountStore::Login(std::string loginId, std::string password, LoginC
 	cb(AuthResult::Ok, AccountInfo{ acc.id });
 }
 
-void MemoryAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback cb)
+void MemoryAccountStore::ListCharacters(uint64_t accountId, uint16_t worldId, CharacterListCallback cb)
 {
 	(void)accountId;
+	(void)worldId;
 	cb(AuthResult::Ok, {}); // 메모리 저장소는 캐릭터를 만들지 않는다(테스트용).
 }
 

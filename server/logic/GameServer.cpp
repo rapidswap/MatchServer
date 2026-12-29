@@ -927,11 +927,13 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 	const uint64_t sessionId = session->Id();
 	const uint64_t accountId = playerSession->accountId; // 클라가 보낸 값이 아니라 로그인 때 세션에 붙인 값.
 
-	spdlog::info("[Logic] session {} character list request accountId={}", sessionId, accountId);
+	const uint16_t worldId = static_cast<uint16_t>(playerSession->worldId); // 월드를 고르기 전이면 0 (모든 월드).
+
+	spdlog::info("[Logic] session {} character list request accountId={} world={}", sessionId, accountId, worldId);
 
 	playerSession->characterQueryPending = true;
-	store_.ListCharacters(accountId,
-		[this, sessionId, accountId](AuthResult result, std::vector<CharacterInfo>characters)
+	store_.ListCharacters(accountId, worldId,
+		[this, sessionId, accountId, worldId](AuthResult result, std::vector<CharacterInfo>characters)
 		{
 			PlayerSession* playerSession = sessions_.Find(sessionId);
 			if (!playerSession)
@@ -942,6 +944,12 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 			if (playerSession->accountId != accountId)
 			{
 				return; // 이 세션의 계정이 바뀌었다.
+			}
+			if (playerSession->worldId != worldId)
+			{
+				// DB를 기다리는 사이에 월드를 다시 골랐다. 이전 월드의 캐릭터를 보여주지 않는다.
+				SendJson(*playerSession->session, PacketId::S2C_CharacterListResult, { {"result",AuthResult::InvalidRequest} });
+				return;
 			}
 
 			if (result != AuthResult::Ok)
@@ -955,6 +963,7 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 			{
 				list.push_back({
 					{"characterId",c.characterId},
+					{"worldId",c.worldId},
 					{"slot",c.slot},
 					{"classId",c.classId},
 					{"name",c.name},
@@ -968,21 +977,52 @@ void GameServer::HandleCharacterList(const std::shared_ptr<ISession>& session)
 
 void GameServer::HandleWorldList(const std::shared_ptr<ISession>& session)
 {
-	nlohmann::json list = nlohmann::json::array();
-	for (const WorldDef& world : kWorlds)
+	PlayerSession* playerSession = sessions_.Find(session->Id());
+	if (!playerSession || playerSession->worldQueryPending)
 	{
-		int population = 0;
-		sessions_.ForEach([&](PlayerSession& playerSession)
-			{
-				if (playerSession.state == LoginState::InWorld && playerSession.worldId == world.id)
-				{
-					++population;
-				}
-			});
-		list.push_back({ {"worldId",world.id},{"name",std::string(world.name)},{"population",population} });
+		return; // 이미 조회 중이면 곧 나갈 응답 하나로 답한다.
 	}
-	SendJson(*session, PacketId::S2C_WorldList, { {"result",AuthResult::Ok},{"worlds",std::move(list)} });
 
+	const uint64_t sessionId = session->Id();
+	const uint64_t accountId = playerSession->accountId;
+
+	playerSession->worldQueryPending = true;
+	store_.ListCharacters(accountId, 0, // 0: 모든 월드. 읽기만 하고 만들지 않는다.
+		[this, sessionId, accountId](AuthResult result, std::vector<CharacterInfo> characters)
+		{
+			PlayerSession* playerSession = sessions_.Find(sessionId);
+			if (!playerSession)
+			{
+				return; // 결과가 오기 전에 끊겼다.
+			}
+			playerSession->worldQueryPending = false;
+			if (playerSession->accountId != accountId)
+			{
+				return; // 이 세션의 계정이 바뀌었다.
+			}
+
+			nlohmann::json list = nlohmann::json::array();
+			for (const WorldDef& world : kWorlds)
+			{
+				int population = 0;
+				sessions_.ForEach([&](PlayerSession& other)
+					{
+						if (other.state == LoginState::InWorld && other.worldId == world.id)
+						{
+							++population;
+						}
+					});
+
+				nlohmann::json entry = { {"worldId",world.id},{"name",std::string(world.name)},{"population",population} };
+				if (result == AuthResult::Ok) // DB가 실패해도 월드는 고를 수 있게 하고 캐릭터 수만 뺀다.
+				{
+					entry["characterCount"] = std::count_if(characters.begin(), characters.end(),
+						[&world](const CharacterInfo& c) { return c.worldId == world.id; });
+				}
+				list.push_back(std::move(entry));
+			}
+			SendJson(*playerSession->session, PacketId::S2C_WorldList, { {"result",AuthResult::Ok},{"worlds",std::move(list)} });
+		});
 }
 
 void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
@@ -1047,10 +1087,11 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 	const uint64_t characterId = it->get<uint64_t>();
 	const uint64_t sessionId = session->Id();
 	const uint64_t accountId = playerSession->accountId;
+	const uint16_t worldId = static_cast<uint16_t>(playerSession->worldId);
 
 	playerSession->characterQueryPending = true;
-	store_.ListCharacters(accountId,
-		[this, sessionId, accountId, characterId](AuthResult result, std::vector<CharacterInfo>characters)
+	store_.ListCharacters(accountId, worldId, // 이 월드 것만 온다. 다른 월드의 내 캐릭터도 아래에서 못 찾아 거절된다.
+		[this, sessionId, accountId, worldId, characterId](AuthResult result, std::vector<CharacterInfo>characters)
 		{
 			PlayerSession* playerSession = sessions_.Find(sessionId);
 			if (!playerSession)
@@ -1069,8 +1110,8 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 				return;
 			}
 			
-			// DB를 기다리는 사이에 방에 들어갔다면 캐릭터를 바꾸면 안된다.
-			if (playerSession->state != LoginState::InWorld || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
+			// DB를 기다리는 사이에 방에 들어갔거나 월드를 다시 골랐다면 캐릭터를 바꾸면 안된다.
+			if (playerSession->state != LoginState::InWorld || playerSession->worldId != worldId || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
 			{
 				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
 				return;

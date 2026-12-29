@@ -1,6 +1,7 @@
 #include "MySqlAccountStore.h"
 #include "mysql/mysql.h"
 #include "db/PasswordHasher.h"
+#include "logic/World.h"
 #include <array>
 #include <string_view>
 
@@ -8,7 +9,7 @@ namespace
 {
 	constexpr unsigned int kErDupEntry = 1062; // ER_DUP_ENTRY: UNIQUE 위반.
 
-	constexpr unsigned int kRequiredSchemaVersion = 5; // V005: raid_clears.
+	constexpr unsigned int kRequiredSchemaVersion = 6; // V006: characters.world_id.
 	constexpr uint8_t kRaidIdKamen = 1;			// raid_clears.raid_id
 
 	constexpr size_t kMaxPendingJobs = 256;		// DB 대기열 최대 요청 수.
@@ -229,7 +230,7 @@ void MySqlAccountStore::Login(std::string loginId, std::string password, LoginCa
 		});
 }
 
-void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback)
+void MySqlAccountStore::ListCharacters(uint64_t accountId, uint16_t worldId, CharacterListCallback characterListCallback)
 {
 	if (!TryReserveJob())
 	{
@@ -237,11 +238,11 @@ void MySqlAccountStore::ListCharacters(uint64_t accountId, CharacterListCallback
 		return;
 	}
 
-	asio::post(dbIo_, [this, accountId, characterListCallback = std::move(characterListCallback)]() mutable
+	asio::post(dbIo_, [this, accountId, worldId, characterListCallback = std::move(characterListCallback)]() mutable
 		{
 			--pendingJobs_;
 			std::vector<CharacterInfo> characters;
-			const AuthResult result = EnsureConnected() ? DoListCharacters(accountId, characters) : AuthResult::ServerError;
+			const AuthResult result = EnsureConnected() ? DoListCharacters(accountId, worldId, characters) : AuthResult::ServerError;
 			asio::post(logicIo_, [characterListCallback = std::move(characterListCallback), result, characters = std::move(characters)]() mutable
 				{
 					characterListCallback(result, std::move(characters));
@@ -299,7 +300,7 @@ AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::
 		return AuthResult::ServerError;
 	}
 
-	// 2) 계정 + 캐릭터 4개를 한 트랜잭션으로. 하나라도 실패하면 전부 취소.
+	// 2) 계정 + 첫 월드의 캐릭터 4개를 한 트랜잭션으로. 하나라도 실패하면 전부 취소.
 	Transaction transaction(conn_);
 	if (!transaction.Begin())
 	{
@@ -314,7 +315,7 @@ AuthResult MySqlAccountStore::DoRegister(const std::string& loginId, const std::
 		return accountResult; // IdTaken / ServerError, transaction 소멸자가 ROLLBACK
 	}
 
-	if (!InsertCharacters(accountId))
+	if (!InsertCharacters(accountId, kWorlds.front().id)) // 다른 월드 캐릭터는 그 월드에 처음 들어갈 때 만든다 (DoListCharacters)
 	{
 		return AuthResult::ServerError; // 계정 INSERT까지 ROLLBACK, 캐릭터 없는 계정이 남지 않는다
 	}
@@ -471,8 +472,8 @@ AuthResult MySqlAccountStore::InsertAccount(const std::string& loginId, const st
 	return AuthResult::Ok;
 }
 
-// 트랜잭션 안에서 호출된다. 하나라도 실패하면 false->DoRegister가 전체 ROLLBACK.
-bool MySqlAccountStore::InsertCharacters(uint64_t accountId)
+// 트랜잭션 안에서 호출된다. 하나라도 실패하면 false->호출한 쪽이 전체 ROLLBACK.
+bool MySqlAccountStore::InsertCharacters(uint64_t accountId, uint16_t worldId)
 {
 	StmtPtr stmt(mysql_stmt_init(conn_));
 	if (!stmt)
@@ -482,7 +483,7 @@ bool MySqlAccountStore::InsertCharacters(uint64_t accountId)
 	}
 
 	// prepare는 한 번만 하고, 값만 바꿔 여러 번 execute한다. (SQL 파싱은 한 번만 한다)
-	constexpr std::string_view sql = "INSERT INTO characters (account_id, slot, class_id, name) VALUES (?, ?, ?, ?)";
+	constexpr std::string_view sql = "INSERT INTO characters (account_id, world_id, slot, class_id, name) VALUES (?, ?, ?, ?, ?)";
 
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
@@ -501,11 +502,12 @@ bool MySqlAccountStore::InsertCharacters(uint64_t accountId)
 			const std::string name = MakeRandomName(attempt > 0);
 
 			// NAME은 반복마다 새 string이라 주소가 바뀐다. -> 매번 다시 bind
-			MYSQL_BIND params[4] = {};
+			MYSQL_BIND params[5] = {};
 			BindUInt64(params[0], accountId);
-			BindUInt8(params[1], slot);
-			BindUInt8(params[2], classId);
-			BindString(params[3], name);
+			BindUInt16(params[1], worldId);
+			BindUInt8(params[2], slot);
+			BindUInt8(params[3], classId);
+			BindString(params[4], name);
 
 			if (mysql_stmt_bind_param(stmt.get(), params)) // 실패하면 true
 			{
@@ -570,7 +572,36 @@ std::string MySqlAccountStore::MakeRandomName(bool withNumber)
 	return name;
 }
 
-AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<CharacterInfo>& out)
+AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, uint16_t worldId, std::vector<CharacterInfo>& out)
+{
+	const AuthResult result = SelectCharacters(accountId, worldId, out);
+	if (result != AuthResult::Ok || worldId == 0 || !out.empty())
+	{
+		return result;
+	}
+
+	// 이 월드에 처음 들어온 계정. DB 스레드는 하나라 같은 계정의 생성이 겹치지 않는다.
+	Transaction transaction(conn_);
+	if (!transaction.Begin())
+	{
+		spdlog::error("[DB] character create begin failed: {}", mysql_error(conn_));
+		return AuthResult::ServerError;
+	}
+	if (!InsertCharacters(accountId, worldId))
+	{
+		return AuthResult::ServerError; // transaction 소멸자가 ROLLBACK
+	}
+	if (!transaction.Commit())
+	{
+		spdlog::error("[DB] character create commit failed: {}", mysql_error(conn_));
+		return AuthResult::ServerError;
+	}
+
+	spdlog::info("[DB] created {} characters accountId={} world={}", kCharacterCount, accountId, worldId);
+	return SelectCharacters(accountId, worldId, out);
+}
+
+AuthResult MySqlAccountStore::SelectCharacters(uint64_t accountId, uint16_t worldId, std::vector<CharacterInfo>& out)
 {
 	out.clear();
 
@@ -583,16 +614,18 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 
 	constexpr std::string_view sql = "SELECT c.character_id, c.slot, c.class_id, c.name, c.level, p.x, p.y, p.z, p.yaw, "
 		"(SELECT COALESCE(UNIX_TIMESTAMP(MAX(r.cleared_at)), 0) FROM raid_clear_members m JOIN raid_clears r ON r.clear_id = m.clear_id "
-		"WHERE m.character_id = c.character_id AND r.raid_id = 1) FROM characters c LEFT JOIN character_positions p ON p.character_id = c.character_id AND p.zone_id = 1 WHERE c.account_id = ? ORDER BY c.slot";
+		"WHERE m.character_id = c.character_id AND r.raid_id = 1), c.world_id FROM characters c LEFT JOIN character_positions p ON p.character_id = c.character_id AND p.zone_id = 1 WHERE c.account_id = ? AND (? = 0 OR c.world_id = ?) ORDER BY c.world_id, c.slot";
 	if (mysql_stmt_prepare(stmt.get(), sql.data(), static_cast<unsigned long>(sql.size())) != 0)
 	{
 		spdlog::error("[DB] character list prepare failed: {}", mysql_stmt_error(stmt.get()));
 		return AuthResult::ServerError;
 	}
 
-	// 입력: accountId.
-	MYSQL_BIND param[1] = {};
+	// 입력: accountId, worldId (0이면 월드로 거르지 않는다).
+	MYSQL_BIND param[3] = {};
 	BindUInt64(param[0], accountId);
+	BindUInt16(param[1], worldId);
+	BindUInt16(param[2], worldId);
 	if (mysql_stmt_bind_param(stmt.get(), param))
 	{
 		spdlog::error("[DB] character list bind param failed: {}", mysql_stmt_error(stmt.get()));
@@ -620,8 +653,9 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	float posYaw = 0.0f;
 	bool posNull = false;			// LEFT JOIN에서 위치 행이 없으면 true.
 	int64_t lastClearAt = 0;
+	uint16_t rowWorldId = 0;
 
-	MYSQL_BIND result[10] = {};
+	MYSQL_BIND result[11] = {};
 	BindUInt64(result[0], characterId);
 	BindUInt8(result[1], slot);
 	BindUInt8(result[2], classId);
@@ -632,6 +666,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	BindFloat(result[7], posZ);
 	BindFloat(result[8], posYaw);
 	BindInt64(result[9], lastClearAt);
+	BindUInt16(result[10], rowWorldId);
 
 	if (mysql_stmt_bind_result(stmt.get(), result))
 	{
@@ -652,6 +687,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 	{
 		CharacterInfo info;
 		info.characterId = characterId;
+		info.worldId = rowWorldId;
 		info.slot = slot;
 		info.classId = classId;
 		info.name.assign(nameBuf, nameLen);
@@ -674,7 +710,7 @@ AuthResult MySqlAccountStore::DoListCharacters(uint64_t accountId, std::vector<C
 		return AuthResult::ServerError;
 	}
 
-	spdlog::info("[DB] character list accountId={} count={}", accountId, out.size());
+	spdlog::info("[DB] character list accountId={} world={} count={}", accountId, worldId, out.size());
 	return AuthResult::Ok;
 }
 

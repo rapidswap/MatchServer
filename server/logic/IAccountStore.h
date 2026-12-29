@@ -24,7 +24,8 @@ struct TownPosition
 struct CharacterInfo
 {
 	uint64_t characterId = 0;
-	uint8_t slot = 0;					 // 0~3
+	uint16_t worldId = 0;				 // World.h의 kWorlds
+	uint8_t slot = 0;					 // 0~3 (월드마다)
 	uint8_t classId = 0;				 // 1~4
 	std::string name;					 // UTF-8
 	uint16_t level = 1;			
@@ -69,7 +70,8 @@ public:
 	virtual void Login(std::string loginId, std::string password, LoginCallback cb) = 0;
 
 	// accounId는 호출하는 쪽(GameServer)이 세션에서 꺼낸 값만 넘긴다.
-	virtual void ListCharacters(uint64_t accountId, CharacterListCallback cb) = 0;
+	// worldId가 0이면 모든 월드의 캐릭터를 돌려준다. 0이 아니면 그 월드 것만 돌려주고, 하나도 없으면 4개를 만들어 돌려준다.
+	virtual void ListCharacters(uint64_t accountId, uint16_t worldId, CharacterListCallback cb) = 0;
 
 	// 결과를 돌려주지 않는다. 실패하면 DB 스레드에서 에러 로그만 남고 이전 위치가 유지된다.
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) = 0;

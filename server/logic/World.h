@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
-// 월드(서버) 목록. 비밀값이 아니라 커밋되는 상수다. 지금은 1개만 연다.
+// 월드(서버) 목록. 비밀값이 아니라 커밋되는 상수다.
 struct WorldDef
 {
 	uint16_t id;

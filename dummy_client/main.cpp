@@ -1864,8 +1864,54 @@ void RunWorlds(const std::string& idPrefix, const std::string& pw)
 	// 7) 월드 2: 월드 1 전용 데디로는 가지 않고, 월드 2 데디가 생기면 그쪽으로 간다
 	DediStatus(T, DediState::Idle); // 하트비트
 	Check(IsOk(Request(A, C2S_LeaveRoom, nlohmann::json::object(), S2C_LeaveRoomResult)), "7 leave room");
+
+	// 캐릭터는 월드마다 따로다: 처음 들어가기 전 0개, 처음 목록을 받을 때 4개 생성, 다시 받아도 그대로
+	auto countOf = [&A](int worldId)
+		{
+			const nlohmann::json resp = Request(A, C2S_WorldList, nlohmann::json::object(), S2C_WorldList);
+			if (IsOk(resp))
+			{
+				for (const auto& w : resp["worlds"])
+				{
+					if (w.value("worldId", 0) == worldId)
+					{
+						return w.value("characterCount", -1);
+					}
+				}
+			}
+			return -1;
+		};
+	auto idsOf = [&A]()
+		{
+			std::vector<uint64_t> ids;
+			const nlohmann::json resp = Request(A, C2S_CharacterList, nlohmann::json::object(), S2C_CharacterListResult);
+			if (IsOk(resp))
+			{
+				for (const auto& c : resp["characters"])
+				{
+					ids.push_back(c.value("characterId", uint64_t{ 0 }));
+				}
+			}
+			return ids;
+		};
+	const std::vector<uint64_t> world1Ids = idsOf();
+	Check(world1Ids.size() == 4, "7 world 1 has 4 characters");
+	Check(countOf(1) == 4 && countOf(2) == 0, "7 world list count 4 / 0 before first enter (new account only)");
 	Check(IsOk(Request(A, C2S_SelectWorld, { {"worldId", 2} }, S2C_SelectWorldResult)), "7 select world 2");
-	Check(IsOk(Request(A, C2S_SelectCharacter, { {"characterId", cidA} }, S2C_SelectCharacterResult)), "7 select character");
+	const std::vector<uint64_t> world2Ids = idsOf();
+	Check(world2Ids.size() == 4, "7 world 2 creates 4 characters");
+	Check(std::none_of(world2Ids.begin(), world2Ids.end(),
+		[&](uint64_t id) { return std::find(world1Ids.begin(), world1Ids.end(), id) != world1Ids.end(); }), "7 world 2 characters differ from world 1");
+	Check(idsOf() == world2Ids, "7 world 2 list again -> same characters");
+	Check(countOf(1) == 4 && countOf(2) == 4, "7 world list count 4 / 4 after first enter");
+	Check(ResultOf(Request(A, C2S_SelectCharacter, { {"characterId", cidA} }, S2C_SelectCharacterResult)) == static_cast<int>(AuthResult::InvalidRequest),
+		"7 world-1 character in world 2 -> InvalidRequest");
+	if (world2Ids.empty())
+	{
+		return;
+	}
+	const uint64_t cidA2 = world2Ids.front();
+	Check(IsOk(Request(A, C2S_SelectCharacter, { {"characterId", cidA2} }, S2C_SelectCharacterResult)), "7 select world-2 character");
 	EnterTown(A);
 	Check(TownResultOf(A) == static_cast<int>(TownEnterFailReason::NoServer), "7 only world-1 dedi -> NoServer");
 
@@ -1879,8 +1925,8 @@ void RunWorlds(const std::string& idPrefix, const std::string& pw)
 	DediStatus(T2, DediState::Idle);
 	EnterTown(A);
 	auto expect2 = RecvExpectPlayer(T2);
-	Check(expect2 && expect2->value("characterId", uint64_t{ 0 }) == cidA, "7 world-2 player -> ExpectPlayer at world-2 dedi");
-	TownAck(T2, cidA, true);
+	Check(expect2 && expect2->value("characterId", uint64_t{ 0 }) == cidA2, "7 world-2 player -> ExpectPlayer at world-2 dedi");
+	TownAck(T2, cidA2, true);
 	Check(TownResultOf(A) == 0, "7 A TravelToTown");
 	ExpectNothing(T, "7 world-1 dedi gets nothing");
 

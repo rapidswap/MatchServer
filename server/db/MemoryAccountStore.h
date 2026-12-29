@@ -11,7 +11,7 @@ public:
 	virtual void Register(std::string loginId, std::string password, RegisterCallback cb) override;
 	virtual void Login(std::string loginId, std::string password, LoginCallback cb) override;
 
-	virtual void ListCharacters(uint64_t accountId, CharacterListCallback cb) override;
+	virtual void ListCharacters(uint64_t accountId, uint16_t worldId, CharacterListCallback cb) override;
 
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
 

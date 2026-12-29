@@ -30,14 +30,14 @@ enum class PacketId : uint16_t
 
 	// 로그인 후 (LoggedIn에서만 받음).
 	C2S_CharacterList			= 20, // 계정은 세션의 accountId로 판단 (클라에서 보낸 값을 믿지 않는다).
-	S2C_CharacterListResult		= 21, // slot 오름차순, 실패면 result만.
-								  // {"result":0, "characters":[{"characterId":1,"slot":0,"classId":1,"name":"...","level":1}]}
+	S2C_CharacterListResult		= 21, // 고른 월드의 캐릭터만 (처음이면 4개를 만든다). 월드를 고르기 전이면 모든 월드. slot 오름차순, 실패면 result만.
+								  // {"result":0, "characters":[{"characterId":1,"worldId":1,"slot":0,"classId":1,"name":"...","level":1}]}
 	C2S_SelectCharacter			= 22, // {"characterId":1}  InWorld에서만. 방에 들어가 있으면 거절
-	S2C_SelectCharacterResult	= 23, // {"result":0, "characterId":1}  (남의 캐릭터·없는 캐릭터 → InvalidRequest)
+	S2C_SelectCharacterResult	= 23, // {"result":0, "characterId":1}  (남의 캐릭터·없는 캐릭터·다른 월드의 내 캐릭터 → InvalidRequest)
 
 	// 월드 선택 (LoggedIn에서만 선택 가능, 선택하면 InWorld)
 	C2S_WorldList				= 30, // 본문 없음.
-	S2C_WorldList				= 31, // {"result":0, "worlds":[{"worldId":1, "name":"루페온", "population":3}]}
+	S2C_WorldList				= 31, // {"result":0, "worlds":[{"worldId":1, "name":"루페온", "population":3, "characterCount":4}]}  characterCount는 내 캐릭터 수 (DB 실패면 빠진다)
 	C2S_SelectWorld				= 32, // {"worldId":1}
 	S2C_SelectWorldResult		= 33, // {"result":0, "worldId":1}  (실패면 result만. 없는 월드·이미 선택함 → InvalidRequest)
 

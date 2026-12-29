@@ -32,7 +32,7 @@ public:
 	virtual void Register(std::string loginId, std::string password, RegisterCallback registerCallback) override;
 	virtual void Login(std::string loginId, std::string password, LoginCallback loginCallback) override;
 
-	virtual void ListCharacters(uint64_t accountId, CharacterListCallback characterListCallback) override;
+	virtual void ListCharacters(uint64_t accountId, uint16_t worldId, CharacterListCallback characterListCallback) override;
 
 	virtual void SaveTownPosition(uint64_t characterId, TownPosition pos) override;
 
@@ -60,12 +60,16 @@ private:
 
 	AuthResult InsertAccount(const std::string& loginId, const std::string& hash, uint64_t& outAccountId);
 
-	bool InsertCharacters(uint64_t accountId);
+	// 그 월드에 캐릭터 4개를 만든다. 트랜잭션 안에서 부른다.
+	bool InsertCharacters(uint64_t accountId, uint16_t worldId);
 
 	std::string MakeRandomName(bool withNumber);
 
-	// 성공하면 out을 slot 순서로 채운다. 실패하면 out은 비어있다.
-	AuthResult DoListCharacters(uint64_t accountId, std::vector<CharacterInfo>& out);
+	// 그 월드에 캐릭터가 없으면 만들고 다시 읽는다. worldId 0이면 모든 월드를 읽기만 한다.
+	AuthResult DoListCharacters(uint64_t accountId, uint16_t worldId, std::vector<CharacterInfo>& out);
+
+	// 성공하면 out을 월드, slot 순서로 채운다. 실패하면 out은 비어있다. worldId 0이면 모든 월드.
+	AuthResult SelectCharacters(uint64_t accountId, uint16_t worldId, std::vector<CharacterInfo>& out);
 
 	// 실패해도 에러 로그만 남긴다.
 	void DoSaveTownPosition(uint64_t characterId, TownPosition pos);
