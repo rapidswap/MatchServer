@@ -36,6 +36,18 @@ inline bool IsLoggedIn(LoginState loginState)
 	return loginState == LoginState::LoggedIn || loginState == LoginState::InWorld;
 }
 
+// 마을 안에서 다른 캐릭터로 바꾸는 중인 거래 (C2S_SwitchCharacter). requestId가 0이면 전환 중이 아니다.
+// 전환 중 PlayerSession::character는 지금 향하는 캐릭터(대상, 복구 중에는 이전 캐릭터)이고, 이전 캐릭터와 마을 연결은 여기서 쥔다.
+struct CharacterSwitch
+{
+	int32_t requestId = 0;
+	CharacterInfo previous;							// 전환 전 캐릭터. 복구와 위치 갱신에 쓴다.
+	uint64_t previousDediSessionId = 0;				// 이전 캐릭터가 있던 마을 데디.
+	bool previousConnected = true;					// 이전 마을 연결이 살아 있다고 보는가 (D2S_PlayerLeft, 데디 끊김으로 false).
+	bool travelIssued = false;						// 지금 목적지로 S2C_TravelToTown/Raid를 보냄.
+	bool recovering = false;						// 이전 캐릭터를 새 마을 티켓으로 되돌리는 중. 여기서 실패하면 끝이다.
+};
+
 struct PlayerSession
 {
 	std::shared_ptr<ISession> session;
@@ -62,6 +74,7 @@ struct PlayerSession
 	bool rejoinAcked = false;								// 레이드 데디가 재입장 티켓을 받음 (TravelToRaid 보냄, 도착(D2S_PlayerJoined) 대기).
 	std::deque<std::chrono::steady_clock::time_point> chatTimes; // 최근에 채팅을 보낸 시각 (도배 제한).
 	uint64_t matchCheckId = 0;								// 수락 창이 떠 있는 매칭 (GameServer::matchChecks_의 키). 0이면 없음.
+	CharacterSwitch characterSwitch;						// 마을 내 캐릭터 전환 거래.
 };
 
 class SessionManager
