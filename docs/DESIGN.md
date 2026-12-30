@@ -254,12 +254,21 @@ Travel을 받은 클라도 MatchServer TCP는 유지한다 (`StartCancelled`·`R
 - 데디 역할: `D2S_Register`에 `"role":"raid"|"town"` 필수. 없거나 모르는 값이면 등록 거절 후 끊는다
   → 같은 실행 파일을 맵과 `-DediRole`만 바꿔 띄운다. 역할을 추측(맵 이름 등)하지 않고 명시해야 실수가 로그에 드러난다
 - 데디 선택: 레이드 할당(`FindIdle`)은 raid 데디만, 마을은 `FindTown`으로 인원이 가장 적은 town 데디
-- 첫 마을 입장은 클라가 요청한다(`C2S_EnterTown`). 캐릭터 선택 직후 서버가 먼저 보내지 않는다
+- 첫 마을 입장은 클라가 요청한다(`C2S_EnterTown`). 마을 밖에서 캐릭터를 선택하면 서버가 이동을 먼저 시작하지 않는다
   → 요청-응답 순서를 지켜야 기존 클라·더미 테스트의 "다음 패킷이 응답" 가정이 깨지지 않는다
 - 데디에 보내는 정보: `{ticket, characterId, accountId, classId, name, expireSec}`. 클라 URL에는 티켓과 CharacterId만
   → 이름·직업은 클라가 보낸 값을 믿지 않는다. 데디는 티켓으로 미리 받은 값을 찾는다
-- 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid, 재입장 중 RaidRejoinPending — 4-5)을 로그인 상태와 따로 둔다. None이 아니면 캐릭터 재선택·재입장 요청을 거절
-- 실패 시 클라는 캐릭터 선택 화면에 머문다. MatchServer TCP가 끊긴 경우만 로그인 화면으로
+- 플레이어 위치 `PlayerLocation`(None → TownPending → InTown → InRaid, 재입장 중 RaidRejoinPending — 4-5)을 로그인 상태와 따로 둔다. `C2S_EnterTown`은 위치가 `None`이고 방이 없거나 `Waiting`일 때만 받는다.
+- `C2S_SelectCharacter`는 월드를 고른 뒤 위치가 `None`이고 방이 없을 때 받는다. 마을 내 재선택에는 `C2S_SwitchCharacter`를 쓴다. 선택 대상은 그 월드에서 계정이 소유한 캐릭터여야 한다.
+- 첫 마을 입장 실패 시 클라는 캐릭터 선택 화면에 머문다. MatchServer TCP가 끊긴 경우만 로그인 화면으로 이동한다.
+
+#### 마을 내 캐릭터 전환
+- `C2S_SwitchCharacter`(24)에 `characterId`와 양의 32비트 정수 `switchRequestId`를 넣는다. `InTown`에서 방이 없거나 `Waiting`인 경우에만 현재와 다른 내 캐릭터를 고를 수 있다.
+- 서버는 `S2C_SwitchCharacterResult`(25)로 같은 `switchRequestId`와 `stage`, `characterId`를 보낸다. 거절은 `rejected`와 선택 필드인 문자열 `reason`으로 알린다.
+- 승인(`accepted`) 뒤 서버가 새 입장을 준비한다. 클라는 `C2S_EnterTown`을 다시 보내지 않는다. 마을 이동 또는 레이드 재입장 패킷에 `switchRequestId`와 대상 `characterId`가 붙는다. 실패 보고 `C2S_TownEnterFailed`에도 두 값을 붙인다.
+- 전환 중 `D2S_ExpectAck`는 `S2D_ExpectPlayer`에서 받은 `ticket`을 그대로 돌려줘야 한다. 타임아웃 뒤 늦은 응답이 같은 캐릭터의 다음 요청을 승인하지 않게 한다. 새 클라를 쓰기 전에 MatchServer와 마을·레이드 데디를 함께 갱신한다.
+- 전환 중에는 이전 캐릭터와 마을 연결 정보를 보관한다. 새 데디가 `D2S_PlayerJoined`로 도착을 확인한 뒤에만 이전 접속을 정리하고 `completed`를 보낸다. 이전 파티·매칭은 전환을 승인할 때 정리하며 실패해도 복원하지 않는다.
+- 기존 접속을 유지할 수 있으면 `failed`에 이전 `characterId`와 `keptPrevious: true`를 보낸다. 새 접속을 이미 시도했거나 기존 연결이 없으면 먼저 `recovering`을 보내고 이전 캐릭터의 마을 티켓을 발급한다. 복귀에 성공하면 `completed`에 `restored: true`를 붙이고, 복귀까지 실패하면 `failed`와 `keptPrevious: false`로 끝낸다. 실패 이유 코드는 `townReason`으로 전달한다.
 
 #### 시퀀스 (성공 경로)
 ```mermaid
@@ -282,7 +291,7 @@ sequenceDiagram
 | 마을 데디 없음 | | `S2C_TownEnterFailed{1 NoServer}` |
 | 캐릭터 미선택·진행 중 방(`Starting`/`InGame`)·이미 이동 중 | | `{4 InvalidRequest}` |
 | 데디 `ok:false` | 위치 None으로 | `{2 ServerFailed}` |
-| Ack 5초 초과 | 그 마을 데디 연결을 끊는다 | `{2 ServerFailed}` |
+| Ack 5초 초과 | 해당 요청이 전환 중이거나 그 데디에 전환 중인 이전 캐릭터가 남아 있으면 그 입장만 실패 처리한다. 그 외에는 마을 데디를 끊는다 | 입장만 실패하면 `{3 TimeOut}`, 연결을 끊으면 `{2 ServerFailed}`. 전환은 25번 상태 응답 |
 | 마을 데디 끊김 | 그 데디로 가던 플레이어 전부 실패 처리 | `{2 ServerFailed}` |
 | Ack 뒤 35초(`kTicketExpireSec` 30 + 5) 안에 `PlayerJoined` 없음 | 위치 None으로 | `{3 TimeOut}` |
 | 클라 `ClientTravel` 실패 | 클라가 `C2S_TownEnterFailed`(62) | 위치 None으로 |
@@ -299,9 +308,10 @@ sequenceDiagram
 
 #### 단계 5 결정: 마을 킥 (2026-12-11)
 - 버그: 같은 계정이 다른 곳에서 로그인하면 MatchServer는 옛 TCP만 끊었다. 마을 데디는 몰랐고, 데디의 중복 검사는 CharacterId만 봐서 같은 계정의 다른 캐릭터로 들어오면 두 캐릭터가 함께 마을에 남았다
-- `KickFromTown(player, reason)`: 위치가 `TownPending`·`InTown`이면 그 마을 데디에 `S2D_Kick{characterId, reason}`을 보내고 위치를 None으로. 호출하는 곳은 두 군데
+- `KickFromTown(player, reason)`: 위치가 `TownPending`·`InTown`이면 그 마을 데디에 `S2D_Kick{characterId, reason}`을 보내고 위치를 None으로.
   - 중복 로그인: 옛 세션을 끊기 전에 바로 (방에서 바로 빼는 것과 같은 이유: `OnDisconnected`를 기다리면 새 세션이 먼저 들어올 수 있다)
   - `OnDisconnected`: 클라 TCP가 끊기면 게임 연결도 끊는다 (위에서 이미 비웠으면 아무것도 안 함)
+- 마을 내 캐릭터 전환은 위의 별도 경로를 쓴다. 승인 시점에는 이전 연결을 킥하지 않는다.
 - `TownPending`이어도 보낸다. 같은 TCP라 `ExpectPlayer`보다 늦게 도착하므로 데디는 받은 티켓을 지울 수 있다. 늦게 온 `ExpectAck`·`PlayerJoined`는 위치가 None이라 기존 규칙대로 무시된다
 - reason: `KickReason` `DuplicateLogin=1`, `Disconnected=2`
 - 데디(EK): 그 CharacterId의 아직 안 쓴 티켓·도착 데이터를 지우고, 접속 중이면 `KickPlayer`. 킥한 PC는 `PlayerLeft`를 보내지 않는다(`SilentLeaves`). 서버는 이미 위치를 비웠고, Left가 늦게 오면 같은 캐릭터로 다시 들어온 새 연결을 지울 수 있다
@@ -864,6 +874,7 @@ dummy_client `clear`와, 서버를 다시 켠 뒤 `clearcheck` (같은 계정). 
   - 10~13: 인증 `C2S_Register`/`S2C_RegisterResult`, `C2S_Login`/`S2C_LoginResult`
   - 20~21: 캐릭터 `C2S_CharacterList`/`S2C_CharacterListResult` (2026-12-01). 요청 본문은 읽지 않고 세션의 accountId로 조회한다 (클라가 보낸 계정 값은 믿지 않는다)
   - 22~23: 캐릭터 선택 `C2S_SelectCharacter`/`S2C_SelectCharacterResult` (5-A)
+  - 24~25: 마을 내 캐릭터 전환 `C2S_SwitchCharacter`/`S2C_SwitchCharacterResult` (4-2)
   - 30~33: 월드 목록·선택 (3-D)
   - 40~49: 방 목록(제목 검색은 4-9)·생성·입장·퇴장, 푸시 `S2C_RoomUpdate`/`S2C_RoomClosed` (5단계)
   - 50~57: 레이드 시작 (6단계, 4-1), 58: 레이드 클리어 알림 `S2C_RaidCleared` (4-12)

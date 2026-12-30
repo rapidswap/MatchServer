@@ -32,8 +32,16 @@ enum class PacketId : uint16_t
 	C2S_CharacterList			= 20, // 계정은 세션의 accountId로 판단 (클라에서 보낸 값을 믿지 않는다).
 	S2C_CharacterListResult		= 21, // 고른 월드의 캐릭터만 (처음이면 4개를 만든다). 월드를 고르기 전이면 모든 월드. slot 오름차순, 실패면 result만.
 								  // {"result":0, "characters":[{"characterId":1,"worldId":1,"slot":0,"classId":1,"name":"...","level":1}]}
-	C2S_SelectCharacter			= 22, // {"characterId":1}  InWorld에서만. 방에 들어가 있으면 거절
-	S2C_SelectCharacterResult	= 23, // {"result":0, "characterId":1}  (남의 캐릭터·없는 캐릭터·다른 월드의 내 캐릭터 → InvalidRequest)
+	C2S_SelectCharacter			= 22, // {"characterId":1} InWorld + 위치 None + 방 없음일 때만 (처음 고르기). 마을 안(InTown)이면 거절 -> 24를 쓴다
+	S2C_SelectCharacterResult	= 23, // 성공 {"result":0,"characterId":1,"switchedInTown":false}, 실패 시 reason(문자열)은 선택
+	C2S_SwitchCharacter			= 24, // {"characterId":2,"switchRequestId":1}  마을 안(InTown)에서만. switchRequestId는 1~int32 최대의 양의 정수 (클라가 정한 거래 번호)
+									  // 방 없음/Waiting이고 내 다른 캐릭터(같은 월드)만. 서버가 도착을 확인하기 전에는 이전 캐릭터를 마을에서 내보내지 않는다. 파티는 승인 시 떠난다(복구해도 되돌리지 않음)
+	S2C_SwitchCharacterResult	= 25, // {"switchRequestId":1,"stage":"...","characterId":2} stage는 아래 중 하나
+									  // "accepted": characterId=대상. 어떤 Travel보다 먼저.  "rejected": characterId=대상(잘못된 요청이면 0), reason(문자열) 선택. 이동·변경 없음
+									  // "recovering": characterId=이전 캐릭터, townReason(숫자, TownEnterFailReason) 선택. 곧 이전 캐릭터의 S2C_TravelToTown이 온다
+									  // "completed": characterId=실제로 도착한 캐릭터, restored(bool: 이전 캐릭터로 복구되어 도착했으면 true)
+									  // "failed": characterId=이전 캐릭터, keptPrevious(bool: 아직 이전 마을에 연결되어 있음), townReason(숫자) 선택. 거래 끝
+									  // 같은 거래의 S2C_TravelToTown/S2C_TravelToRaid에는 switchRequestId와 characterId가 같이 실린다
 
 	// 월드 선택 (LoggedIn에서만 선택 가능, 선택하면 InWorld)
 	C2S_WorldList				= 30, // 본문 없음.
@@ -66,14 +74,14 @@ enum class PacketId : uint16_t
 	C2S_ReadyResponse			= 53, // {"checkId":1,"accept":true}  지금 창의 checkId가 아니면 무시한다 (응답 없음)
 	S2C_ReadyState				= 54, // {"checkId":1,"characterId":22}  누가 수락할 때마다 전원에게. 거절은 55로 끝난다
 	S2C_StartCancelled			= 55, // {"reason":1,"characterIds":[22]}  방 멤버 전원 (CancelReason). characterIds는 준비 확인이 취소됐을 때만: 거절·무응답·이탈한 사람
-	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만
+	S2C_TravelToRaid			= 56, // {"address":"host:port","ticket":"...","matchId":1}  각자 자기 티켓만. 캐릭터 전환 중 재입장이면 "switchRequestId","characterId"도
 	// 57: S2C_RaidEnded (3차)
 	S2C_RaidCleared				= 58, // {"matchId":1,"firstClear":true,"record":{"clearedAt":1797973200,"members":[{"characterId":21,"name":"...","classId":1}]}}
 									  // 클리어를 DB에 저장한 뒤, 그 레이드 안에 있는 사람에게. firstClear: 이번이 전 서버 최초. record: 최초 클리어 기록 (저장 실패면 없음)
 
-	S2C_TravelToTown			= 60, // {"address":"ip:port","ticket":"...")
-	S2C_TownEnterFailed			= 61, // {"reason":1} -> 1 NoServer, 2 ServerFailed, 3 TimeOut
-	C2S_TownEnterFailed			= 62,
+	S2C_TravelToTown			= 60, // {"address":"ip:port","ticket":"..."}  캐릭터 전환 중이면 "switchRequestId","characterId"도 (복구 포함)
+	S2C_TownEnterFailed			= 61, // {"reason":1} -> 1 NoServer, 2 ServerFailed, 3 TimeOut. 캐릭터 전환 중에는 보내지 않고 25(recovering/failed)로 알린다
+	C2S_TownEnterFailed			= 62, // 본문 없음(일반) 또는 {"switchRequestId":1,"characterId":2} (전환 중 이동 실패 보고). 전환 중에는 현재 거래와 다른/태그 없는 보고를 무시한다
 	C2S_LeaveRaid				= 63,
 	C2S_EnterTown				= 64, //  캐릭터 선택 후 마을 입장 요청 -> TravelToTown 또는 TownEnterFailed.	
 
@@ -106,7 +114,8 @@ enum class PacketId : uint16_t
 	D2S_Status					= 101, // {"state":0,"players":0,"phase":0}  2초마다 (하트비트 겸용). 6초 동안 없으면 끊는다. phase: 레이드 전투 중 1, 정비소 0 (없으면 1)
 	D2S_Result					= 102, // {"matchId":1,"result":0}
 	D2S_AllocateAck				= 103, // {"matchId":1,"ok":true}  Allocate를 받고 티켓을 저장한 뒤
-	D2S_ExpectAck				= 104, // {"characterId":1,"ok":true}
+	D2S_ExpectAck				= 104, // {"characterId":1,"ok":true,"ticket":"..."}  ticket(선택): S2D_ExpectPlayer로 받은 값을 실패 응답(ok:false)에도 그대로 되돌린다.
+		                                   // 캐릭터 전환 중(마을·레이드 재입장)에는 필수이고 현재 대기 중인 티켓과 같아야 한다. 일반 흐름은 생략할 수 있지만 보내면 비교한다. 다르면 무시.
 	D2S_PlayerJoined			= 105, // {"characterId":1}
 	D2S_PlayerLeft				= 106, // {"characterId":1, "pos":{"x":0,"y":0,"z":0,"yaw":0}}  pos는 선택(town만): 퇴장 위치 → DB 저장 (4-4)
 	D2S_PlayerPos				= 107, // {"characterId":1, "pos":{...}} town만. 위치 저장 전용: 킥으로 나갈 때 (4-4)

@@ -39,6 +39,21 @@ private:
 	void HandleWorldList(const std::shared_ptr<ISession>& session);
 	void HandleSelectWorld(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	// 마을 안 캐릭터 전환 요청 (C2S_SwitchCharacter).
+	void HandleSwitchCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
+	// 처음 고르기(switchRequestId 0)와 마을 안 전환이 공유하는 검사와 DB 조회.
+	void RequestCharacterSelect(const std::shared_ptr<ISession>& session, uint64_t characterId, int32_t switchRequestId);
+	// 승인된 전환 시작: accepted를 보낸 뒤 방·매칭을 정리하고 대상 캐릭터로 이동을 시작한다. 이전 마을 연결은 도착이 확인된 뒤에만 내보낸다.
+	void BeginCharacterSwitch(PlayerSession& playerSession, int32_t switchRequestId, CharacterInfo target);
+	// 지금 목적지(마을 또는 레이드 재입장) 이동이 실패했다. 도착 전이고 이전 마을이 살아 있으면 그대로 되돌리고,
+	// 아니면 이전 캐릭터를 새 마을 티켓으로 복구한다. 복구가 실패하면 종료(failed). 호출하는 쪽이 목적지 위치 상태(ClearTown, 레이드 자리)를 먼저 정리한다.
+	void HandleSwitchTravelFailed(PlayerSession& playerSession, std::optional<TownEnterFailReason> townReason);
+	// 목적지 도착(D2S_PlayerJoined) 확인: 이전 마을 연결을 내보내고 completed를 보낸다.
+	void CompleteCharacterSwitch(PlayerSession& playerSession, uint64_t arrivalDediSessionId);
+	// 클라 끊김·중복 로그인: 이전 마을 연결이 남아 있으면 내보내고 거래를 버린다 (응답 없음).
+	void AbandonCharacterSwitch(PlayerSession& playerSession, KickReason reason);
+	// 이 마을 데디에 이전 캐릭터를 두고 있는 전환 중인 세션. 없으면 nullptr.
+	PlayerSession* FindSwitchPrevious(uint64_t dediSessionId, uint64_t characterId);
 
 	void HandleRoomList(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleCreateRoom(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
@@ -92,7 +107,8 @@ private:
 	void HandleDediResult(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
 
 	void HandleEnterTown(const std::shared_ptr<ISession>& session);
-	void HandleTownEnterFailed(const std::shared_ptr<ISession>& session);
+	// req: 본문 JSON (비었거나 없으면 널). 전환 중에는 {switchRequestId, characterId}가 현재 전환과 맞는 실패 보고만 받는다.
+	void HandleTownEnterFailed(const std::shared_ptr<ISession>& session, const nlohmann::json& req);
 	void HandleLeaveRaid(const std::shared_ptr<ISession>& session);
 
 	void HandleDediExpectAck(const std::shared_ptr<ISession>& session, PlayerSession& playerSession, const nlohmann::json& req);
@@ -166,6 +182,7 @@ private:
 	void SendKick(uint64_t dediSessionId, uint64_t characterId, KickReason reason);
 	// 마을로 가는 중이거나 마을 안이면 그 마을 데디에 S2D_Kick을 보내고 위치를 비운다 (중복 로그인, TCP 끊김).
 	// 레이드에서 마을로 가던 중이면 레이드 데디에서도 내보낸다. 이미 나가기로 했으므로 오프라인 자리는 남기지 않는다.
+	// 캐릭터 전환 중이면 거래를 버리고 이전 캐릭터의 마을 연결도 내보낸다.
 	void KickFromTown(PlayerSession& playerSession, KickReason reason);
 
 private:
