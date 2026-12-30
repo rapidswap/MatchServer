@@ -302,6 +302,54 @@ namespace
 		playerSession.townAcked = false;
 		playerSession.townTicket.clear();
 	}
+
+	// 캐릭터를 고르거나 마을에서 바꿀 수 없는 이유. 가능하면 nullptr. DB를 기다리는 사이 상태가 바뀔 수 있어 조회 전후에 모두 쓴다.
+	const char* SelectCharacterRejectReason(const PlayerSession* playerSession, RoomManager& rooms, uint64_t characterId)
+	{
+		if (!playerSession || playerSession->state != LoginState::InWorld)
+		{
+			return "월드를 먼저 선택해 주세요.";
+		}
+		if (playerSession->characterQueryPending)
+		{
+			return "이전 캐릭터 요청을 처리 중입니다.";
+		}
+
+		switch (playerSession->location)
+		{
+		case PlayerLocation::InRaid:
+		case PlayerLocation::RaidRejoinPending:
+			return "레이드 중에는 다른 캐릭터로 전환할 수 없습니다.";
+		case PlayerLocation::TownPending:
+			return "이동 중에는 캐릭터를 전환할 수 없습니다.";
+		case PlayerLocation::InTown:
+			if (playerSession->roomId != 0)
+			{
+				const Room* room = rooms.Find(playerSession->roomId);
+				if (!room || room->state != RoomState::Waiting)
+				{
+					return "레이드 시작 중에는 캐릭터를 전환할 수 없습니다.";
+				}
+			}
+			if (characterId == playerSession->character.characterId)
+			{
+				return "이미 접속 중인 캐릭터입니다.";
+			}
+			break;
+		case PlayerLocation::None:
+			if (playerSession->roomId != 0)
+			{
+				return "파티에 소속된 상태에서는 캐릭터를 변경할 수 없습니다.";
+			}
+			break;
+		}
+		return nullptr;
+	}
+
+	void SendSelectCharacterRejected(ISession& session, const char* reason)
+	{
+		SendJson(session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest}, {"reason", reason} });
+	}
 }
 
 void GameServer::OnConnected(std::shared_ptr<ISession> session)
@@ -1068,23 +1116,24 @@ void GameServer::HandleSelectWorld(const std::shared_ptr<ISession>& session, con
 void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session, const nlohmann::json& req)
 {
 	PlayerSession* playerSession = sessions_.Find(session->Id());
-	if (!playerSession || playerSession->state != LoginState::InWorld || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None
-		|| playerSession->characterQueryPending)
+
+	// 음수, 문자열, 0은 거른다 (0으로 남는다). 양수 Json 정수는 unsigned로 파싱된다.
+	uint64_t characterId = 0;
+	if (auto it = req.find("characterId"); it != req.end() && it->is_number_unsigned())
 	{
-		// 월드를 아직 안 골랐거나 방안에서 캐릭터를 바꾸려함. 또는 앞선 캐릭터 요청의 결과 대기 중.
-		SendJson(*session, PacketId::S2C_SelectCharacterResult, { {"result",AuthResult::InvalidRequest} });
-		return;
-	}
-	
-	// 음수, 문자열, 0은 거른다. 양수 Json 정수는 unsigned로 파싱된다.
-	auto it = req.find("characterId");
-	if (it == req.end() || !it->is_number_unsigned() || it->get<uint64_t>() == 0)
-	{
-		SendJson(*session, PacketId::S2C_SelectCharacterResult, { {"result",AuthResult::InvalidRequest} });
-		return;
+		characterId = it->get<uint64_t>();
 	}
 
-	const uint64_t characterId = it->get<uint64_t>();
+	if (const char* reason = SelectCharacterRejectReason(playerSession, rooms_, characterId))
+	{
+		SendSelectCharacterRejected(*session, reason);
+		return;
+	}
+	if (characterId == 0)
+	{
+		SendSelectCharacterRejected(*session, "잘못된 캐릭터 요청입니다.");
+		return;
+	}
 	const uint64_t sessionId = session->Id();
 	const uint64_t accountId = playerSession->accountId;
 	const uint16_t worldId = static_cast<uint16_t>(playerSession->worldId);
@@ -1110,13 +1159,17 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 				return;
 			}
 			
-			// DB를 기다리는 사이에 방에 들어갔거나 월드를 다시 골랐다면 캐릭터를 바꾸면 안된다.
-			if (playerSession->state != LoginState::InWorld || playerSession->worldId != worldId || playerSession->roomId != 0 || playerSession->location != PlayerLocation::None)
+			// DB를 기다리는 사이에 월드를 다시 골랐거나 레이드가 시작됐다면 캐릭터를 바꾸면 안된다.
+			if (playerSession->worldId != worldId)
 			{
-				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
+				SendSelectCharacterRejected(*playerSession->session, "월드를 먼저 선택해 주세요.");
 				return;
 			}
-
+			if (const char* reason = SelectCharacterRejectReason(playerSession, rooms_, characterId))
+			{
+				SendSelectCharacterRejected(*playerSession->session, reason);
+				return;
+			}
 
 			auto found = std::find_if(characters.begin(), characters.end(),
 				[characterId](const CharacterInfo& characterInfo)
@@ -1127,17 +1180,31 @@ void GameServer::HandleSelectCharacter(const std::shared_ptr<ISession>& session,
 			if (found == characters.end())
 			{
 				spdlog::warn("[Logic] session {} accountId={} select not-owned character {}", sessionId, accountId, characterId);
-				SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult, { {"result", AuthResult::InvalidRequest} });
+				SendSelectCharacterRejected(*playerSession->session, "선택할 수 없는 캐릭터입니다.");
 				return;
 			}
 
+			const bool wasInTown = playerSession->location == PlayerLocation::InTown;
 			RemoveJoinRequests(sessionId); // 방장이 본 캐릭터와 다른 캐릭터가 들어가지 않게.
+			if (wasInTown)
+			{
+				// 방, 매칭, 마을 데디는 이전 characterId로 정리해야 하므로 character를 바꾸기 전에 한다.
+				LeaveRoom(*playerSession);
+				KickFromTown(*playerSession, KickReason::Disconnected);
+			}
 			playerSession->character = std::move(*found);
-			spdlog::info("[Logic] session {} accountId={} selected character {} ({})",
-				sessionId, accountId, characterId, playerSession->character.name);
+			spdlog::info("[Logic] session {} accountId={} selected character {} ({}) switchedInTown={}",
+				sessionId, accountId, characterId, playerSession->character.name, wasInTown);
 
 			SendJson(*playerSession->session, PacketId::S2C_SelectCharacterResult,
-				{ {"result", AuthResult::Ok}, {"characterId", characterId} });
+				{ {"result", AuthResult::Ok}, {"characterId", characterId}, {"switchedInTown", wasInTown} });
+				if (wasInTown)
+				{
+					if (!TryRejoinRaid(*playerSession))
+					{
+						SendToTown(*playerSession);
+					}
+				}
 		});
 }
 
